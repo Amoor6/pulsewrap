@@ -1,0 +1,147 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body {
+    background-color: #09090b;
+    color: #f4f4f5;
+    overflow-x: hidden;
+    max-width: 100vw;
+    overscroll-behavior-y: none;
+    -webkit-tap-highlight-color: transparent;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.mb-safe {
+  margin-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Hide horizontal scrollbars on mobile filter strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Minimal, Apple-like fluid motion primitives */
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes sheetUp {
+  from {
+    opacity: 0;
+    transform: translateY(100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalPop {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes toastIn {
+  from {
+    opacity: 0;
+    transform: translateY(-12px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes slideStory {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes eqBounce1 {
+  0%, 100% { height: 30%; }
+  50% { height: 95%; }
+}
+@keyframes eqBounce2 {
+  0%, 100% { height: 85%; }
+  45% { height: 25%; }
+}
+@keyframes eqBounce3 {
+  0%, 100% { height: 45%; }
+  55% { height: 100%; }
+}
+
+.animate-fade-up {
+  animation: fadeUp 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-sheet-up {
+  animation: sheetUp 320ms cubic-bezier(0.32, 0.72, 0, 1) both;
+}
+
+.animate-modal-pop {
+  animation: modalPop 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-toast-in {
+  animation: toastIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-story-slide {
+  animation: slideStory 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.eq-bar-1 {
+  animation: eqBounce1 0.85s ease-in-out infinite;
+}
+.eq-bar-2 {
+  animation: eqBounce2 0.75s ease-in-out infinite;
+}
+.eq-bar-3 {
+  animation: eqBounce3 0.95s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-fade-up,
+  .animate-sheet-up,
+  .animate-modal-pop,
+  .animate-toast-in,
+  .animate-story-slide,
+  .eq-bar-1,
+  .eq-bar-2,
+  .eq-bar-3 {
+    animation: none !important;
+  }
+}

@@ -1,0 +1,426 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Activity,
+  Clock,
+  Disc3,
+  Flame,
+  Laptop,
+  Play,
+  RefreshCw,
+  Smartphone,
+  Sparkles,
+  TrendingUp,
+  WifiOff
+} from 'lucide-react';
+import type { DashboardStats, StatsRange } from '../types';
+import { CoverArt } from './CoverArt';
+
+const RANGES: Array<{ key: StatsRange; label: string }> = [
+  { key: 'today', label: 'Today' },
+  { key: '7d', label: '7D' },
+  { key: '30d', label: '30D' },
+  { key: 'year', label: 'Year' },
+  { key: 'all', label: 'All' }
+];
+
+export function DashboardView({
+  onPlayTrackId,
+  onOpenWrapped,
+  refreshTrigger
+}: {
+  onPlayTrackId: (trackId: number) => void;
+  onOpenWrapped: () => void;
+  refreshTrigger: number;
+}) {
+  const [range, setRange] = useState<StatsRange>('30d');
+  const [metric, setMetric] = useState<'plays' | 'minutes'>('plays');
+  const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [selectedBar, setSelectedBar] = useState<{ day: string; minutes: number; plays: number } | null>(null);
+
+  const loadStats = async (selectedRange = range) => {
+    setLoading(true);
+    try {
+      const res = await fetch(`/api/stats?range=${selectedRange}`);
+      if (res.ok) {
+        const json = (await res.json()) as DashboardStats;
+        setStats(json);
+      }
+    } catch {
+      // Offline mode uses cached Service Worker response
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadStats(range);
+  }, [range, refreshTrigger]);
+
+  const maxDailyMin = Math.max(1, ...(stats?.dailyActivity.map((d) => d.minutes) || [1]));
+
+  return (
+    <div className="animate-fade-up space-y-5 pb-6 min-w-0">
+      {/* Wrapped Hero Banner */}
+      <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-950/90 via-zinc-900 to-indigo-950/90 border border-white/10 p-4 sm:p-6">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 min-w-0">
+          <div className="min-w-0">
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400 mb-1">
+              <Activity className="w-3.5 h-3.5 shrink-0" /> Live Monitoring
+            </div>
+            <h2 className="text-lg sm:text-2xl font-bold text-white leading-tight">
+              Your Listening Vault
+            </h2>
+            <p className="text-xs sm:text-sm text-zinc-400 mt-1 leading-relaxed">
+              30s+ counts as 1 play (loops included). Active seconds sync automatically.
+            </p>
+          </div>
+          <button
+            onClick={onOpenWrapped}
+            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-500 via-indigo-500 to-pink-500 text-white font-semibold text-xs sm:text-sm shadow-lg shadow-indigo-500/20 hover:brightness-110 active:scale-[0.98] transition cursor-pointer shrink-0"
+          >
+            <Sparkles className="w-4 h-4 shrink-0" />
+            <span>Open Wrapped Story</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Compact Mobile-First Filter Row */}
+      <div className="flex items-center justify-between gap-2 min-w-0">
+        <div className="flex items-center gap-1 bg-zinc-900/90 p-1 rounded-2xl border border-zinc-800/90 overflow-x-auto no-scrollbar min-w-0">
+          {RANGES.map((r) => (
+            <button
+              key={r.key}
+              onClick={() => setRange(r.key)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                range === r.key
+                  ? 'bg-emerald-500 text-zinc-950 shadow-sm'
+                  : 'text-zinc-400 hover:text-zinc-100'
+              }`}
+            >
+              {r.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center bg-zinc-900/90 p-1 rounded-xl border border-zinc-800/90 text-xs">
+            <button
+              onClick={() => setMetric('plays')}
+              className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                metric === 'plays' ? 'bg-zinc-800 text-white font-semibold' : 'text-zinc-400'
+              }`}
+            >
+              Plays
+            </button>
+            <button
+              onClick={() => setMetric('minutes')}
+              className={`px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                metric === 'minutes' ? 'bg-zinc-800 text-white font-semibold' : 'text-zinc-400'
+              }`}
+            >
+              Time
+            </button>
+          </div>
+          <button
+            onClick={() => void loadStats(range)}
+            className="p-2 rounded-xl bg-zinc-900 border border-zinc-800/90 text-zinc-400 hover:text-white active:scale-95 transition cursor-pointer"
+            title="Refresh stats"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Grid — Crisp Tabular Numbers, Never Overflows */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5 sm:gap-3">
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-3.5 sm:p-4 min-w-0">
+          <div className="flex items-center justify-between text-zinc-400 text-xs">
+            <span className="truncate">Today</span>
+            <Clock className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          </div>
+          <div className="text-xl sm:text-2xl font-bold text-white mt-1.5 tabular-nums truncate">
+            {stats?.summary.todayMinutes ?? 0}
+            <span className="text-xs font-normal text-zinc-400 ml-1">min</span>
+          </div>
+          <div className="text-[11px] text-zinc-500 mt-0.5 truncate">
+            {stats?.summary.todayPlays ?? 0} plays today
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-3.5 sm:p-4 min-w-0">
+          <div className="flex items-center justify-between text-zinc-400 text-xs">
+            <span className="truncate">Total Time</span>
+            <TrendingUp className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+          </div>
+          <div className="text-xl sm:text-2xl font-bold text-white mt-1.5 tabular-nums truncate">
+            {(stats?.summary.rangeMinutes ?? 0) >= 120
+              ? `${stats?.summary.rangeHours ?? 0}h`
+              : `${stats?.summary.rangeMinutes ?? 0}m`}
+          </div>
+          <div className="text-[11px] text-zinc-500 mt-0.5 truncate">
+            {stats?.summary.rangeMinutes ?? 0} min listened
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-3.5 sm:p-4 min-w-0">
+          <div className="flex items-center justify-between text-zinc-400 text-xs">
+            <span className="truncate">Plays (30s+)</span>
+            <Disc3 className="w-3.5 h-3.5 text-pink-400 shrink-0" />
+          </div>
+          <div className="text-xl sm:text-2xl font-bold text-white mt-1.5 tabular-nums truncate">
+            {stats?.summary.rangePlays ?? 0}
+          </div>
+          <div className="text-[11px] text-zinc-500 mt-0.5 truncate">
+            {stats?.summary.uniqueTracks ?? 0} songs • {stats?.summary.uniqueArtists ?? 0} artists
+          </div>
+        </div>
+
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-3.5 sm:p-4 min-w-0">
+          <div className="flex items-center justify-between text-zinc-400 text-xs">
+            <span className="truncate">Streak</span>
+            <Flame className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+          </div>
+          <div className="text-xl sm:text-2xl font-bold text-white mt-1.5 tabular-nums truncate">
+            {stats?.summary.currentStreakDays ?? 0}
+            <span className="text-xs font-normal text-zinc-400 ml-1">days</span>
+          </div>
+          <div className="text-[11px] text-zinc-500 mt-0.5 truncate">
+            Best: {stats?.summary.longestStreakDays ?? 0}d
+          </div>
+        </div>
+
+        <div className="col-span-2 lg:col-span-1 rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-3.5 sm:p-4 min-w-0">
+          <div className="flex items-center justify-between text-zinc-400 text-xs">
+            <span className="truncate">Offline Share</span>
+            <WifiOff className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+          </div>
+          <div className="text-xl sm:text-2xl font-bold text-white mt-1.5 tabular-nums truncate">
+            {stats?.summary.offlinePercent ?? 0}%
+          </div>
+          <div className="text-[11px] text-zinc-500 mt-0.5 truncate">Played from local device cache</div>
+        </div>
+      </div>
+
+      {/* 30-Day Activity Chart (Tap-Friendly on Touch Screens!) */}
+      <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">
+        <div className="flex items-center justify-between gap-2 mb-3 min-w-0">
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-white truncate">Last 30 Days</h3>
+            <p className="text-xs text-zinc-400 truncate">
+              {selectedBar
+                ? `${selectedBar.day}: ${selectedBar.minutes} min • ${selectedBar.plays} plays`
+                : 'Tap any bar to inspect daily totals'}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-end gap-1 sm:gap-1.5 h-32 pt-2">
+          {(stats?.dailyActivity || []).map((d) => {
+            const pct = Math.max(d.minutes > 0 ? 10 : 4, Math.round((d.minutes / maxDailyMin) * 100));
+            const isSelected = selectedBar?.day === d.day;
+            return (
+              <button
+                type="button"
+                key={d.day}
+                onClick={() => setSelectedBar(d)}
+                className="flex-1 flex flex-col items-center justify-end h-full cursor-pointer focus:outline-none"
+                title={`${d.day}: ${d.minutes} min (${d.plays} plays)`}
+              >
+                <div
+                  style={{ height: `${pct}%` }}
+                  className={`w-full rounded-t transition-all duration-300 ${
+                    isSelected
+                      ? 'bg-indigo-400 scale-y-105'
+                      : d.minutes > 0
+                        ? 'bg-gradient-to-t from-emerald-600 to-emerald-400 hover:brightness-110'
+                        : 'bg-zinc-800/70'
+                  }`}
+                />
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex justify-between text-[11px] text-zinc-500 mt-2 tabular-nums">
+          <span>{stats?.dailyActivity[0]?.day.slice(5)}</span>
+          <span>Today</span>
+        </div>
+      </div>
+
+      {/* Top Artists & Top Songs */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">
+          <h3 className="text-sm font-semibold text-white mb-3">Top Artists</h3>
+          {!stats?.topArtists.length ? (
+            <p className="text-xs text-zinc-500 py-6 text-center">
+              Play a track in PulseWrap or your Linux music player to populate artist rankings.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {[...stats.topArtists]
+                .sort((a, b) => (metric === 'plays' ? b.plays - a.plays : b.minutes - a.minutes))
+                .slice(0, 8)
+                .map((artist, idx) => (
+                  <div
+                    key={artist.id}
+                    className="flex items-center gap-2.5 p-2 rounded-xl hover:bg-zinc-800/45 transition min-w-0"
+                  >
+                    <span className="w-5 text-xs font-bold text-zinc-500 text-center tabular-nums shrink-0">
+                      {idx + 1}
+                    </span>
+                    <CoverArt
+                      coverPath={artist.image_path}
+                      title={artist.name}
+                      className="w-9 h-9 rounded-full"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm font-medium text-white truncate">{artist.name}</div>
+                      <div className="text-[11px] text-zinc-500 truncate">
+                        {artist.track_count} {artist.track_count === 1 ? 'song' : 'songs'}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0 tabular-nums">
+                      <div className="text-xs font-semibold text-emerald-400">
+                        {metric === 'plays' ? `${artist.plays} plays` : `${artist.minutes}m`}
+                      </div>
+                      <div className="text-[11px] text-zinc-500">
+                        {metric === 'plays' ? `${artist.minutes}m` : `${artist.plays} plays`}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">
+          <h3 className="text-sm font-semibold text-white mb-3">Top Songs</h3>
+          {!stats?.topTracks.length ? (
+            <p className="text-xs text-zinc-500 py-6 text-center">
+              Your most-played tracks and exact minutes will appear here.
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {[...stats.topTracks]
+                .sort((a, b) => (metric === 'plays' ? b.plays - a.plays : b.minutes - a.minutes))
+                .slice(0, 8)
+                .map((track, idx) => (
+                  <div
+                    key={track.id}
+                    onClick={() => track.has_file && onPlayTrackId(track.id)}
+                    className={`flex items-center gap-2.5 p-2 rounded-xl transition min-w-0 ${
+                      track.has_file
+                        ? 'hover:bg-zinc-800/60 active:scale-[0.99] cursor-pointer group'
+                        : 'opacity-80'
+                    }`}
+                  >
+                    <span className="w-5 text-xs font-bold text-zinc-500 text-center tabular-nums shrink-0">
+                      {idx + 1}
+                    </span>
+                    <div className="relative shrink-0">
+                      <CoverArt coverPath={track.cover_path} title={track.title} className="w-9 h-9 rounded-xl" />
+                      {Boolean(track.has_file) && (
+                        <div className="hidden group-hover:flex absolute inset-0 bg-black/60 rounded-xl items-center justify-center">
+                          <Play className="w-3.5 h-3.5 text-white fill-white" />
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm font-medium text-white truncate">{track.title}</div>
+                      <div className="text-[11px] text-zinc-400 truncate">{track.artist_name}</div>
+                    </div>
+                    <div className="text-right shrink-0 tabular-nums">
+                      <div className="text-xs font-semibold text-indigo-400">
+                        {metric === 'plays' ? `${track.plays} plays` : `${track.minutes}m`}
+                      </div>
+                      <div className="text-[11px] text-zinc-500">
+                        {metric === 'plays' ? `${track.minutes}m` : `${track.plays} plays`}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Devices & Recent Sessions */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">
+          <h3 className="text-sm font-semibold text-white mb-3">Devices &amp; Players</h3>
+          {!stats?.deviceBreakdown.length ? (
+            <p className="text-xs text-zinc-500 py-4 text-center">No device sessions logged yet.</p>
+          ) : (
+            <div className="space-y-2.5">
+              {stats.deviceBreakdown.map((dev, i) => (
+                <div
+                  key={`${dev.id}-${dev.player_app}-${i}`}
+                  className="flex items-center justify-between gap-3 p-3 rounded-xl bg-zinc-950/60 border border-zinc-800/70 min-w-0"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    {dev.platform.toLowerCase().includes('ios') ||
+                    dev.platform.toLowerCase().includes('android') ? (
+                      <Smartphone className="w-4 h-4 text-pink-400 shrink-0" />
+                    ) : (
+                      <Laptop className="w-4 h-4 text-emerald-400 shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-white truncate">{dev.nickname}</div>
+                      <div className="text-[11px] text-zinc-400 truncate">{dev.player_app}</div>
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 tabular-nums">
+                    <div className="text-xs font-semibold text-white">{dev.minutes} min</div>
+                    <div className="text-[11px] text-zinc-500">{dev.plays} plays</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">
+          <h3 className="text-sm font-semibold text-white mb-3">Recent Sessions</h3>
+          {!stats?.recentSessions.length ? (
+            <p className="text-xs text-zinc-500 py-4 text-center">Recent plays will stream here.</p>
+          ) : (
+            <div className="space-y-2 max-h-72 overflow-y-auto pr-0.5 min-w-0">
+              {stats.recentSessions.map((s) => (
+                <div
+                  key={s.uuid}
+                  className="flex items-center gap-2.5 p-2 rounded-xl bg-zinc-950/40 border border-zinc-800/50 text-xs min-w-0"
+                >
+                  <CoverArt coverPath={s.cover_path} title={s.title} className="w-8 h-8 rounded-lg" />
+                  <div className="flex-1 min-w-0">
+                    <div className="text-zinc-100 font-medium truncate">{s.title}</div>
+                    <div className="text-zinc-500 text-[11px] truncate">
+                      {s.artist_name} • {s.device_nickname}
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0 space-y-0.5 tabular-nums">
+                    <div className="font-semibold text-zinc-200">{s.active_seconds}s</div>
+                    <div className="flex items-center justify-end gap-1">
+                      {Boolean(s.was_offline) && (
+                        <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 text-[10px]">
+                          Offline
+                        </span>
+                      )}
+                      {Boolean(s.counted_as_play) ? (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px]">
+                          +1
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[10px]">
+                          &lt;30s
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

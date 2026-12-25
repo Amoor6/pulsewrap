@@ -1,0 +1,184 @@
+export interface Track {
+  id: number;
+  title: string;
+  artist_id: number;
+  artist_name: string;
+  album: string | null;
+  genre: string | null;
+  release_year: number | null;
+  duration_sec: number;
+  file_size: number;
+  cover_path: string | null;
+  source_origin: 'local' | 'telegram' | 'upload' | 'mpris';
+  playable: number;
+  play_count: number;
+  listened_minutes: number;
+}
+
+export interface Artist {
+  id: number;
+  name: string;
+  image_path: string | null;
+  track_count: number;
+  play_count: number;
+  listened_minutes: number;
+}
+
+export interface Playlist {
+  id: number;
+  name: string;
+  description: string | null;
+  is_wrapped: number;
+  wrapped_key: string | null;
+  created_at: string;
+  trackIds: number[];
+}
+
+export interface DeviceInfo {
+  id: string;
+  nickname: string;
+  platform: string;
+  last_synced_at: string;
+}
+
+export interface LibraryPayload {
+  tracks: Track[];
+  artists: Artist[];
+  playlists: Playlist[];
+  devices: DeviceInfo[];
+}
+
+export type StatsRange = 'today' | '7d' | '30d' | 'year' | 'all';
+
+export interface DashboardStats {
+  range: StatsRange;
+  summary: {
+    todayMinutes: number;
+    todayPlays: number;
+    rangeMinutes: number;
+    rangeHours: number;
+    rangePlays: number;
+    uniqueArtists: number;
+    uniqueTracks: number;
+    offlinePercent: number;
+    currentStreakDays: number;
+    longestStreakDays: number;
+  };
+  dailyActivity: Array<{ day: string; minutes: number; plays: number }>;
+  topArtists: Array<{
+    id: number;
+    name: string;
+    image_path: string | null;
+    plays: number;
+    minutes: number;
+    track_count: number;
+  }>;
+  topTracks: Array<{
+    id: number;
+    title: string;
+    artist_name: string;
+    cover_path: string | null;
+    duration_sec: number;
+    has_file: number;
+    plays: number;
+    minutes: number;
+  }>;
+  topGenres: Array<{ genre: string; plays: number; minutes: number }>;
+  deviceBreakdown: Array<{
+    id: string;
+    nickname: string;
+    platform: string;
+    player_app: string;
+    plays: number;
+    minutes: number;
+  }>;
+  recentSessions: Array<{
+    uuid: string;
+    track_id: number;
+    title: string;
+    artist_name: string;
+    cover_path: string | null;
+    device_nickname: string;
+    player_app: string;
+    started_at: string;
+    active_seconds: number;
+    counted_as_play: number;
+    was_offline: number;
+  }>;
+}
+
+export interface WrappedPeriodOption {
+  key: string;
+  label: string;
+  kind: 'annual' | 'monthly' | 'all';
+  minutes: number;
+}
+
+export interface WrappedPeriodsResponse {
+  isWrappedSeason: boolean;
+  annualWrappedMonth: number;
+  annualWrappedDay: number;
+  periods: WrappedPeriodOption[];
+}
+
+export interface WrappedReport {
+  periodKey: string;
+  periodTitle: string;
+  totals: {
+    totalMinutes: number;
+    totalHours: number;
+    totalPlays: number;
+    uniqueArtists: number;
+    uniqueTracks: number;
+    daysListened: number;
+    offlineMinutes: number;
+    onlineMinutes: number;
+    offlinePercent: number;
+  };
+  peakDay: { day: string; minutes: number; plays: number } | null;
+  topArtists: Array<{
+    id: number;
+    name: string;
+    image_path: string | null;
+    plays: number;
+    minutes: number;
+    first_listened_day: string;
+    favoriteTrack: { title: string; plays: number } | null;
+  }>;
+  topTracks: Array<{
+    id: number;
+    title: string;
+    artist_name: string;
+    cover_path: string | null;
+    duration_sec: number;
+    has_file: number;
+    plays: number;
+    minutes: number;
+  }>;
+  playlistTrackIds: number[];
+  singleDayObsession: {
+    track_id: number;
+    title: string;
+    artist_name: string;
+    cover_path: string | null;
+    day: string;
+    plays_in_day: number;
+    minutes_in_day: number;
+  } | null;
+  topGenres: Array<{ genre: string; plays: number; minutes: number }>;
+  hourlyClock: Array<{ hour: number; minutes: number }>;
+  persona: { title: string; subtitle: string };
+  streaks: {
+    currentStreakDays: number;
+    longestStreakDays: number;
+    longestStart: string | null;
+    longestEnd: string | null;
+  };
+  devices: Array<{
+    nickname: string;
+    platform: string;
+    player_app: string;
+    plays: number;
+    minutes: number;
+  }>;
+}
