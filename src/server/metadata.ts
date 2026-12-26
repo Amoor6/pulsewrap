@@ -88,7 +88,129 @@ export function findOrCreateArtist(rawName: string): number {
   const res = db
     .prepare('INSERT INTO artists (name, normalized_name) VALUES (?, ?)')
     .run(primary, norm);
-  return Number(res.lastInsertRowid);
+  const newArtistId = Number(res.lastInsertRowid);
+
+  const settings = loadSettings();
+  if (settings.enableOnlineEnrichment && norm !== 'unknown artist') {
+    void fetchArtistCoverOnline(newArtistId, primary).catch(() => {});
+  }
+  return newArtistId;
+}
+
+export async function fetchArtistCoverOnline(
+  artistId: number,
+  artistName: string
+): Promise<string | null> {
+  if (!artistName || artistName.toLowerCase() === 'unknown artist') return null;
+
+  let imageUrl: string | null = null;
+
+  // 1. Try Deezer public artist search (real high-res artist portraits, zero API key)
+  try {
+    const res = await fetch(
+      `https://api.deezer.com/search/artist?q=${encodeURIComponent(artistName)}&limit=1`,
+      { signal: AbortSignal.timeout(4000), headers: { 'User-Agent': 'PulseWrap/1.1' } }
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        data?: Array<{ picture_xl?: string; picture_big?: string; picture_medium?: string }>;
+      };
+      const hit = json.data?.[0];
+      imageUrl = hit?.picture_xl || hit?.picture_big || hit?.picture_medium || null;
+    }
+  } catch {
+    // fallback to iTunes
+  }
+
+  // 2. Fallback to iTunes Search artwork
+  if (!imageUrl) {
+    try {
+      const res = await fetch(
+        `https://itunes.apple.com/search?term=${encodeURIComponent(artistName)}&entity=song&limit=1`,
+        { signal: AbortSignal.timeout(3500), headers: { 'User-Agent': 'PulseWrap/1.1' } }
+      );
+      if (res.ok) {
+        const json = (await res.json()) as { results?: Array<{ artworkUrl100?: string }> };
+        const art = json.results?.[0]?.artworkUrl100;
+        if (art) imageUrl = art.replace('100x100bb', '600x600bb');
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  if (!imageUrl) return null;
+
+  try {
+    const imgRes = await fetch(imageUrl, { signal: AbortSignal.timeout(4500) });
+    if (!imgRes.ok) return null;
+    const buf = Buffer.from(await imgRes.arrayBuffer());
+    const contentType = imgRes.headers.get('content-type') || '';
+    const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
+    const picHash = crypto.createHash('md5').update(buf).digest('hex');
+    const filename = `artist-${picHash}.${ext}`;
+    const dest = path.join(COVERS_DIR, filename);
+    if (!fs.existsSync(dest)) {
+      fs.writeFileSync(dest, buf);
+    }
+    db.prepare('UPDATE artists SET image_path = ? WHERE id = ?').run(filename, artistId);
+    return filename;
+  } catch {
+    return null;
+  }
+}
+
+export function formatAudioQuality(
+  filePath: string,
+  format?: {
+    lossless?: boolean;
+    bitrate?: number;
+    sampleRate?: number;
+    bitsPerSample?: number;
+    codec?: string;
+    container?: string;
+  }
+): string {
+  const ext = path.extname(filePath).toLowerCase().replace('.', '');
+  const bitrateKbps = format?.bitrate ? Math.round(format.bitrate / 1000) : 0;
+  const sampleRate = format?.sampleRate || 0;
+  const bitDepth = format?.bitsPerSample || 0;
+  const isLossless =
+    Boolean(format?.lossless) || ext === 'flac' || ext === 'wav';
+
+  if (isLossless) {
+    if (bitDepth >= 24 || sampleRate > 48000) {
+      return ext === 'wav' ? 'WAV Hi-Res' : 'FLAC Hi-Res';
+    }
+    return ext === 'wav' ? 'WAV' : 'FLAC';
+  }
+
+  const labelMap: Record<string, string> = {
+    mp3: 'MP3',
+    m4a: 'AAC',
+    aac: 'AAC',
+    opus: 'OPUS',
+    ogg: 'OGG',
+    webm: 'OPUS'
+  };
+  const codec = labelMap[ext] || ext.toUpperCase() || 'AUDIO';
+  if (bitrateKbps > 0) {
+    // Round standard CBR/VBR bitrates cleanly (e.g. 319 -> 320k, 127 -> 128k)
+    const standard = [64, 96, 128, 160, 192, 256, 320];
+    const snapped = standard.find((s) => Math.abs(s - bitrateKbps) <= 6) ?? bitrateKbps;
+    return `${codec} ${snapped}k`;
+  }
+  return codec;
+}
+
+export async function computeFileQuality(filePath: string): Promise<string | null> {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const meta = await parseFile(filePath, { duration: true, skipCovers: true });
+    return formatAudioQuality(filePath, meta.format);
+  } catch {
+    return formatAudioQuality(filePath);
+  }
 }
 
 export function computeFileHash(filePath: string): { hash: string; size: number } {
@@ -115,17 +237,31 @@ export async function indexAudioFile(
   if (!fs.existsSync(filePath)) return null;
 
   const byPath = db
-    .prepare('SELECT id FROM tracks WHERE file_path = ?')
-    .get(filePath) as { id: number } | undefined;
-  if (byPath) return byPath.id;
+    .prepare('SELECT id, source_origin FROM tracks WHERE file_path = ?')
+    .get(filePath) as { id: number; source_origin: string } | undefined;
+  if (byPath) {
+    if (byPath.source_origin !== origin) {
+      db.prepare('UPDATE tracks SET source_origin = ? WHERE id = ?').run(origin, byPath.id);
+    }
+    return byPath.id;
+  }
 
   const { hash, size } = computeFileHash(filePath);
 
   // Deduplicate exact identical binary files (e.g. "Song (2).mp3")
   const byHash = db
-    .prepare('SELECT id, file_path FROM tracks WHERE file_hash = ?')
-    .get(hash) as { id: number; file_path: string | null } | undefined;
+    .prepare('SELECT id, file_path, source_origin FROM tracks WHERE file_hash = ?')
+    .get(hash) as { id: number; file_path: string | null; source_origin: string } | undefined;
   if (byHash && byHash.file_path && fs.existsSync(byHash.file_path)) {
+    // If duplicate exists in Telegram Desktop and a copy is now in ~/Music, prefer ~/Music
+    if (byHash.source_origin === 'telegram' && origin !== 'telegram') {
+      db.prepare('UPDATE tracks SET file_path = ?, file_size = ?, source_origin = ? WHERE id = ?').run(
+        filePath,
+        size,
+        origin,
+        byHash.id
+      );
+    }
     return byHash.id;
   }
 
@@ -136,6 +272,7 @@ export async function indexAudioFile(
   let releaseYear: number | null = null;
   let durationSec = 0;
   let coverFilename: string | null = null;
+  let audioQuality: string | null = null;
 
   try {
     const meta = await parseFile(filePath, { duration: true });
@@ -145,6 +282,7 @@ export async function indexAudioFile(
     genre = meta.common.genre?.[0] ? cleanText(meta.common.genre[0]) : null;
     releaseYear = meta.common.year || null;
     durationSec = meta.format.duration || 0;
+    audioQuality = formatAudioQuality(filePath, meta.format);
 
     const pic = meta.common.picture?.[0];
     if (pic && pic.data?.length) {
@@ -158,6 +296,7 @@ export async function indexAudioFile(
     }
   } catch (err) {
     console.warn(`[metadata] Could not parse tags for ${filePath}, falling back to filename:`, err);
+    audioQuality = formatAudioQuality(filePath);
   }
 
   const fallback = parseFilenameFallback(filePath);
@@ -184,20 +323,22 @@ export async function indexAudioFile(
         genre = COALESCE(?, genre),
         release_year = COALESCE(?, release_year),
         cover_path = COALESCE(?, cover_path),
+        audio_quality = COALESCE(?, audio_quality),
         source_origin = ?
       WHERE id = ?
     `).run(
       filePath, size, hash,
       durationSec, durationSec,
-      album, genre, releaseYear, coverFilename, origin,
+      album, genre, releaseYear, coverFilename, audioQuality, origin,
       placeholder.id
     );
     trackId = placeholder.id;
   } else if (byHash) {
     // Re-point missing file path to new location & origin
-    db.prepare('UPDATE tracks SET file_path = ?, file_size = ?, source_origin = ? WHERE id = ?').run(
+    db.prepare('UPDATE tracks SET file_path = ?, file_size = ?, audio_quality = COALESCE(?, audio_quality), source_origin = ? WHERE id = ?').run(
       filePath,
       size,
+      audioQuality,
       origin,
       byHash.id
     );
@@ -207,12 +348,12 @@ export async function indexAudioFile(
       .prepare(`
         INSERT INTO tracks (
           title, normalized_title, artist_id, album, genre, release_year,
-          duration_sec, file_path, file_size, file_hash, cover_path, source_origin
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          duration_sec, file_path, file_size, file_hash, cover_path, audio_quality, source_origin
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         title, normTitle, artistId, album, genre, releaseYear,
-        durationSec, filePath, size, hash, coverFilename, origin
+        durationSec, filePath, size, hash, coverFilename, audioQuality, origin
       );
     trackId = Number(res.lastInsertRowid);
   }

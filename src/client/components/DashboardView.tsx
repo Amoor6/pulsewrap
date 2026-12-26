@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   Activity,
+  Calendar,
   Clock,
   Disc3,
   Flame,
@@ -9,10 +10,12 @@ import {
   RefreshCw,
   Smartphone,
   Sparkles,
+  Trash2,
   TrendingUp,
   WifiOff
 } from 'lucide-react';
-import type { DashboardStats, StatsRange } from '../types';
+import type { DashboardStats, StatsRange, WrappedPeriodsResponse } from '../types';
+import { apiFetch } from '../serverConnection';
 import { CoverArt } from './CoverArt';
 
 const RANGES: Array<{ key: StatsRange; label: string }> = [
@@ -26,25 +29,56 @@ const RANGES: Array<{ key: StatsRange; label: string }> = [
 export function DashboardView({
   onPlayTrackId,
   onOpenWrapped,
+  onSessionDeleted,
+  onNotify,
   refreshTrigger
 }: {
   onPlayTrackId: (trackId: number) => void;
-  onOpenWrapped: () => void;
+  onOpenWrapped: (periodKey?: string) => void;
+  onSessionDeleted: () => void;
+  onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
   refreshTrigger: number;
 }) {
   const [range, setRange] = useState<StatsRange>('30d');
   const [metric, setMetric] = useState<'plays' | 'minutes'>('plays');
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [wrappedPeriods, setWrappedPeriods] = useState<WrappedPeriodsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [selectedBar, setSelectedBar] = useState<{ day: string; minutes: number; plays: number } | null>(null);
+  const [confirmDeleteUuid, setConfirmDeleteUuid] = useState<string | null>(null);
+  const [deletingUuid, setDeletingUuid] = useState<string | null>(null);
+
+  const handleDeleteSession = async (uuid: string, title: string) => {
+    setDeletingUuid(uuid);
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(uuid)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        onNotify('error', 'Could not delete session — check home Wi-Fi connection.');
+        return;
+      }
+      setConfirmDeleteUuid(null);
+      onNotify('info', `Removed play session for "${title}"`);
+      onSessionDeleted();
+      await loadStats(range);
+    } catch {
+      onNotify('error', 'Connect to home Wi-Fi to delete sessions.');
+    } finally {
+      setDeletingUuid(null);
+    }
+  };
 
   const loadStats = async (selectedRange = range) => {
     setLoading(true);
     try {
-      const res = await fetch(`/api/stats?range=${selectedRange}`);
-      if (res.ok) {
-        const json = (await res.json()) as DashboardStats;
-        setStats(json);
+      const [statsRes, wrappedRes] = await Promise.all([
+        apiFetch(`/api/stats?range=${selectedRange}`),
+        apiFetch('/api/wrapped/periods')
+      ]);
+      if (statsRes.ok) {
+        setStats((await statsRes.json()) as DashboardStats);
+      }
+      if (wrappedRes.ok) {
+        setWrappedPeriods((await wrappedRes.json()) as WrappedPeriodsResponse);
       }
     } catch {
       // Offline mode uses cached Service Worker response
@@ -61,27 +95,15 @@ export function DashboardView({
 
   return (
     <div className="animate-fade-up space-y-5 pb-6 min-w-0">
-      {/* Wrapped Hero Banner */}
-      <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-emerald-950/90 via-zinc-900 to-indigo-950/90 border border-white/10 p-4 sm:p-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3.5 min-w-0">
-          <div className="min-w-0">
-            <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400 mb-1">
-              <Activity className="w-3.5 h-3.5 shrink-0" /> Live Monitoring
-            </div>
-            <h2 className="text-lg sm:text-2xl font-bold text-white leading-tight">
-              Your Listening Vault
-            </h2>
-            <p className="text-xs sm:text-sm text-zinc-400 mt-1 leading-relaxed">
-              30s+ counts as 1 play (loops included). Active seconds sync automatically.
-            </p>
+      {/* Calm Live Monitoring Header */}
+      <div className="flex items-center justify-between gap-3 min-w-0">
+        <div className="min-w-0">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+            <Activity className="w-3.5 h-3.5 shrink-0" /> Live Monitoring
           </div>
-          <button
-            onClick={onOpenWrapped}
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-500 via-indigo-500 to-pink-500 text-white font-semibold text-xs sm:text-sm shadow-lg shadow-indigo-500/20 hover:brightness-110 active:scale-[0.98] transition cursor-pointer shrink-0"
-          >
-            <Sparkles className="w-4 h-4 shrink-0" />
-            <span>Open Wrapped Story</span>
-          </button>
+          <h2 className="text-lg sm:text-xl font-bold text-white leading-tight mt-0.5">
+            Your Listening Vault
+          </h2>
         </div>
       </div>
 
@@ -415,12 +437,99 @@ export function DashboardView({
                       )}
                     </div>
                   </div>
+                  <div className="shrink-0">
+                    {confirmDeleteUuid === s.uuid ? (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={deletingUuid === s.uuid}
+                          onClick={() => void handleDeleteSession(s.uuid, s.title)}
+                          className="px-2 py-1 rounded-lg bg-rose-500 text-white text-[10px] font-semibold hover:bg-rose-400 cursor-pointer"
+                        >
+                          {deletingUuid === s.uuid ? '...' : 'Delete'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteUuid(null)}
+                          className="px-1.5 py-1 rounded-lg bg-zinc-800 text-zinc-300 text-[10px] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        aria-label={`Delete play session for ${s.title}`}
+                        onClick={() => setConfirmDeleteUuid(s.uuid)}
+                        className="p-1.5 rounded-lg text-zinc-600 hover:text-rose-400 transition cursor-pointer"
+                        title="Delete play session"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>
           )}
         </div>
       </div>
+
+      {/* Rewarding Monthly & Annual Wrapped Milestone Card (Quiet & Scheduled) */}
+      {wrappedPeriods && (
+        <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 min-w-0">
+            <div className="flex items-start gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-zinc-800/90 border border-zinc-700/70 flex items-center justify-center shrink-0 mt-0.5">
+                {wrappedPeriods.readyPeriod ? (
+                  <Sparkles className="w-4 h-4 text-emerald-400" />
+                ) : (
+                  <Calendar className="w-4 h-4 text-zinc-400" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-white">
+                  {wrappedPeriods.readyPeriod
+                    ? `${wrappedPeriods.readyPeriod.label} Ready`
+                    : 'Monthly & Annual Wrapped'}
+                </h3>
+                <p className="text-xs text-zinc-400 mt-0.5 leading-relaxed">
+                  {wrappedPeriods.readyPeriod ? (
+                    <>
+                      Your completed milestone recap is unlocked. Next:{' '}
+                      <span className="text-zinc-300">
+                        {wrappedPeriods.nextMonthly.label} in {wrappedPeriods.nextMonthly.daysRemaining}d
+                      </span>
+                      .
+                    </>
+                  ) : (
+                    <>
+                      {wrappedPeriods.nextMonthly.label} unlocks in{' '}
+                      <strong className="text-zinc-200">
+                        {wrappedPeriods.nextMonthly.daysRemaining}{' '}
+                        {wrappedPeriods.nextMonthly.daysRemaining === 1 ? 'day' : 'days'}
+                      </strong>{' '}
+                      • {wrappedPeriods.nextAnnual.label} in {wrappedPeriods.nextAnnual.daysRemaining}d.
+                    </>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            {wrappedPeriods.periods.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  onClick={() => onOpenWrapped(wrappedPeriods.readyPeriod?.key)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/25 active:scale-[0.98] transition cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  View Recap
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

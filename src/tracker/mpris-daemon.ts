@@ -79,7 +79,10 @@ function isBrowserPlayer(raw: string): boolean {
 async function runPlayerctl(args: string[]): Promise<string> {
   try {
     const { stdout } = await execFileAsync('playerctl', args, { timeout: 1500 });
-    return stdout.trim();
+    // Only strip the trailing newline: a full trim() would eat the leading tab of
+    // tab-separated metadata when {{artist}} is empty, shifting every field left
+    // (title became the length in µs and the PulseWrap browser guard was bypassed).
+    return stdout.replace(/\r?\n+$/, '');
   } catch {
     return '';
   }
@@ -146,7 +149,7 @@ async function pollPlayers(): Promise<void> {
 
   for (const player of activePlayers) {
     seenPlayers.add(player);
-    const status = await runPlayerctl(['-p', player, 'status']);
+    const status = (await runPlayerctl(['-p', player, 'status'])).trim();
     if (status !== 'Playing') {
       const prev = sessions.get(player);
       if (prev) {

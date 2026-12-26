@@ -1,0 +1,306 @@
+const LEARNED_ENDPOINTS_KEY = 'pulsewrap_learned_endpoints';
+const CUSTOM_ENDPOINTS_KEY = 'pulsewrap_custom_endpoints';
+const ACTIVE_ENDPOINT_KEY = 'pulsewrap_active_endpoint';
+
+interface HealthProbePayload {
+  ok?: boolean;
+  hostname?: string;
+  lanIps?: string[];
+  certIps?: string[];
+  endpoints?: string[];
+  httpPort?: number;
+  httpsPort?: number;
+}
+
+export interface ServerConnectionInfo {
+  reachable: boolean;
+  /** Empty string when connected to window.location.origin, otherwise full origin like https://10.42.0.1:4583 */
+  activeOrigin: string;
+  /** Human-readable URL of the active server */
+  activeUrl: string;
+  /** Short network label for the status pill */
+  label: string;
+}
+
+function normalizeOrigin(raw: string): string | null {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  const withProto = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : `${window.location.protocol}//${trimmed}`;
+  try {
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    // Prevent Mixed Content blocks when PWA is loaded over HTTPS
+    if (window.location.protocol === 'https:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function isLocalhostPage(): boolean {
+  const h = window.location.hostname;
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+function readUrlList(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .map((item) => (typeof item === 'string' ? normalizeOrigin(item) : null))
+      .filter((u): u is string => Boolean(u));
+  } catch {
+    return [];
+  }
+}
+
+function writeUrlList(key: string, urls: string[]): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(Array.from(new Set(urls))));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function describeOrigin(originUrl: string): string {
+  try {
+    const host = new URL(originUrl).hostname;
+    if (host === '10.42.0.1' || host.startsWith('10.42.') || host.startsWith('172.20.10.')) {
+      return 'Hotspot';
+    }
+    if (host === '127.0.0.1' || host === 'localhost' || host === '::1') {
+      return 'Local';
+    }
+    if (host.startsWith('100.')) {
+      return 'Tailscale';
+    }
+    if (originUrl === window.location.origin) {
+      return 'Home Wi-Fi';
+    }
+    return 'LAN Wi-Fi';
+  } catch {
+    return 'Home Wi-Fi';
+  }
+}
+
+let activeOrigin = '';
+let activeLabel = describeOrigin(window.location.origin);
+
+// Restore last working origin on startup so first requests hit the right interface immediately
+(() => {
+  if (isLocalhostPage()) return;
+  try {
+    const saved = localStorage.getItem(ACTIVE_ENDPOINT_KEY);
+    if (saved) {
+      const norm = normalizeOrigin(saved);
+      if (norm && norm !== window.location.origin) {
+        activeOrigin = norm;
+        activeLabel = describeOrigin(norm);
+      }
+    }
+  } catch {
+    // ignore
+  }
+})();
+
+export function getActiveServerOrigin(): string {
+  return activeOrigin;
+}
+
+export function getActiveServerUrl(): string {
+  return activeOrigin || window.location.origin;
+}
+
+export function getActiveConnectionLabel(): string {
+  return activeLabel;
+}
+
+export function apiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return activeOrigin ? `${activeOrigin}${normalizedPath}` : normalizedPath;
+}
+
+export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
+  return fetch(apiUrl(path), init);
+}
+
+export function getLearnedEndpoints(): string[] {
+  return readUrlList(LEARNED_ENDPOINTS_KEY);
+}
+
+export function getCustomEndpoints(): string[] {
+  return readUrlList(CUSTOM_ENDPOINTS_KEY);
+}
+
+export function addCustomEndpoint(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Auto-append default port if user enters just an IP or hostname (e.g. "10.42.0.1" or "192.168.1.50")
+  let candidate = trimmed;
+  if (!/^https?:\/\//i.test(candidate)) {
+    const proto = window.location.protocol;
+    const defaultPort = window.location.port || (proto === 'https:' ? '4583' : '4580');
+    candidate = candidate.includes(':') ? `${proto}//${candidate}` : `${proto}//${candidate}:${defaultPort}`;
+  }
+  const normalized = normalizeOrigin(candidate);
+  if (!normalized) return null;
+  const current = getCustomEndpoints();
+  if (!current.includes(normalized)) {
+    writeUrlList(CUSTOM_ENDPOINTS_KEY, [...current, normalized]);
+  }
+  return normalized;
+}
+
+export function removeCustomEndpoint(url: string): void {
+  const next = getCustomEndpoints().filter((u) => u !== url);
+  writeUrlList(CUSTOM_ENDPOINTS_KEY, next);
+}
+
+function learnEndpointsFromHealth(health: HealthProbePayload): void {
+  if (isLocalhostPage()) return;
+  const candidates: string[] = [...getLearnedEndpoints()];
+  const isHttps = window.location.protocol === 'https:';
+  const port = isHttps ? (health.httpsPort || 4583) : (health.httpPort || 4580);
+  const proto = isHttps ? 'https:' : 'http:';
+
+  if (Array.isArray(health.endpoints)) {
+    for (const ep of health.endpoints) {
+      const norm = normalizeOrigin(ep);
+      if (norm) candidates.push(norm);
+    }
+  }
+  const ips = [...(health.lanIps || []), ...(health.certIps || [])];
+  for (const ip of ips) {
+    if (!ip || ip.startsWith('127.')) continue;
+    const norm = normalizeOrigin(`${proto}//${ip}:${port}`);
+    if (norm) candidates.push(norm);
+  }
+  if (health.hostname) {
+    const norm = normalizeOrigin(`${proto}//${health.hostname}.local:${port}`);
+    if (norm) candidates.push(norm);
+  }
+  // Always keep default Omarchy/Linux hotspot gateway in learned list
+  const hotspot = normalizeOrigin(`${proto}//10.42.0.1:${port}`);
+  if (hotspot) candidates.push(hotspot);
+
+  writeUrlList(LEARNED_ENDPOINTS_KEY, candidates);
+}
+
+function setActiveEndpoint(originUrl: string): void {
+  activeOrigin = originUrl === window.location.origin ? '' : originUrl;
+  activeLabel = describeOrigin(originUrl);
+  try {
+    if (activeOrigin) {
+      localStorage.setItem(ACTIVE_ENDPOINT_KEY, activeOrigin);
+    } else {
+      localStorage.removeItem(ACTIVE_ENDPOINT_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function probeOrigin(originUrl: string, timeoutMs: number): Promise<{ origin: string; health: HealthProbePayload }> {
+  const res = await fetch(`${originUrl}/api/health?t=${Date.now()}`, {
+    cache: 'no-store',
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const health = (await res.json()) as HealthProbePayload;
+  if (!health?.ok || typeof health.httpPort !== 'number') {
+    throw new Error('Not a PulseWrap server');
+  }
+  return { origin: originUrl, health };
+}
+
+function buildCandidateOrigins(): string[] {
+  const list: string[] = [];
+  const push = (raw: string | null) => {
+    if (!raw) return;
+    const norm = normalizeOrigin(raw);
+    if (norm && !list.includes(norm)) list.push(norm);
+  };
+
+  push(getActiveServerUrl());
+  push(window.location.origin);
+
+  // On localhost / E2E test servers, never fail over to another machine/port unless user explicitly added one
+  if (isLocalhostPage()) {
+    for (const custom of getCustomEndpoints()) push(custom);
+    return list;
+  }
+
+  for (const custom of getCustomEndpoints()) push(custom);
+  for (const learned of getLearnedEndpoints()) push(learned);
+
+  const proto = window.location.protocol;
+  const port = window.location.port || (proto === 'https:' ? '4583' : '4580');
+  push(`${proto}//10.42.0.1:${port}`);
+  return list;
+}
+
+export async function discoverServerConnection(): Promise<ServerConnectionInfo> {
+  if (!navigator.onLine) {
+    return {
+      reachable: false,
+      activeOrigin,
+      activeUrl: getActiveServerUrl(),
+      label: activeLabel
+    };
+  }
+
+  const candidates = buildCandidateOrigins();
+  const primary = candidates[0];
+
+  // Fast path: check currently active endpoint first
+  if (primary) {
+    try {
+      const hit = await probeOrigin(primary, 1800);
+      if (navigator.onLine) {
+        setActiveEndpoint(hit.origin);
+        learnEndpointsFromHealth(hit.health);
+        return {
+          reachable: true,
+          activeOrigin,
+          activeUrl: hit.origin,
+          label: activeLabel
+        };
+      }
+    } catch {
+      // Fall through to parallel failover across all other known endpoints
+    }
+  }
+
+  const fallbacks = candidates.slice(1);
+  if (fallbacks.length > 0 && navigator.onLine) {
+    try {
+      const hit = await Promise.any(fallbacks.map((originUrl) => probeOrigin(originUrl, 2800)));
+      if (navigator.onLine) {
+        setActiveEndpoint(hit.origin);
+        learnEndpointsFromHealth(hit.health);
+        return {
+          reachable: true,
+          activeOrigin,
+          activeUrl: hit.origin,
+          label: activeLabel
+        };
+      }
+    } catch {
+      // No known endpoint is currently reachable
+    }
+  }
+
+  return {
+    reachable: false,
+    activeOrigin,
+    activeUrl: getActiveServerUrl(),
+    label: activeLabel
+  };
+}

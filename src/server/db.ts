@@ -78,6 +78,36 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_sessions_device ON play_sessions(device_id);
 `);
 
+// Safe incremental schema migrations
+const trackCols = new Set(
+  (db.prepare('PRAGMA table_info(tracks)').all() as Array<{ name: string }>).map((c) => c.name)
+);
+if (!trackCols.has('lyrics_plain')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN lyrics_plain TEXT');
+}
+if (!trackCols.has('lyrics_synced')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN lyrics_synced TEXT');
+}
+if (!trackCols.has('lyrics_source')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN lyrics_source TEXT');
+}
+if (!trackCols.has('audio_quality')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN audio_quality TEXT');
+}
+if (!trackCols.has('is_liked')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN is_liked INTEGER NOT NULL DEFAULT 0');
+}
+if (!trackCols.has('liked_at')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN liked_at TEXT');
+}
+
+const playlistCols = new Set(
+  (db.prepare('PRAGMA table_info(playlists)').all() as Array<{ name: string }>).map((c) => c.name)
+);
+if (!playlistCols.has('cover_path')) {
+  db.exec('ALTER TABLE playlists ADD COLUMN cover_path TEXT');
+}
+
 export function ensureDevice(id: string, nickname: string, platform: string): void {
   const stmt = db.prepare(`
     INSERT INTO devices (id, nickname, platform, last_synced_at)

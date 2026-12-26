@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -7,17 +8,29 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
+    {
+      name: 'inline-apple-touch-icon',
+      transformIndexHtml(html) {
+        // Safari's Home Screen installer can fall back to a monogram when its icon fetch fails.
+        const icon = readFileSync(new URL('./public/apple-touch-icon-v3.png', import.meta.url));
+        return html.replace('href="/apple-touch-icon-v3.png"', `href="data:image/png;base64,${icon.toString('base64')}"`);
+      }
+    },
     VitePWA({
       registerType: 'autoUpdate',
+      injectRegister: 'inline',
       includeAssets: [
         'apple-touch-icon.png',
         'apple-touch-icon-v2.png',
+        'apple-touch-icon-v3.png',
         'apple-touch-icon-precomposed.png',
         'icon-192.png',
         'icon-512.png',
         'favicon.png'
       ],
       manifest: {
+        id: '/?app=pulsewrap',
+        scope: '/',
         name: 'PulseWrap',
         short_name: 'PulseWrap',
         description: 'Offline & online music player, total tracker, and personal Wrapped',
@@ -28,7 +41,7 @@ export default defineConfig({
         start_url: '/',
         icons: [
           {
-            src: '/apple-touch-icon-v2.png',
+            src: '/apple-touch-icon-v3.png',
             sizes: '180x180',
             type: 'image/png'
           },
@@ -55,7 +68,7 @@ export default defineConfig({
         navigateFallbackDenylist: [/^\/api\//, /^\/certs\//],
         runtimeCaching: [
           {
-            urlPattern: /^\/api\/(library|stats|wrapped|playlists|settings)/,
+            urlPattern: /^\/api\/(stats|wrapped|playlists|settings)/,
             handler: 'NetworkFirst',
             options: {
               cacheName: 'api-metadata-cache-v2',

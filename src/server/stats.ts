@@ -310,50 +310,99 @@ export function listWrappedPeriods() {
 
   const settings = loadSettings();
   const now = new Date();
-  const isWrappedSeason =
-    now.getMonth() + 1 > settings.annualWrappedMonth ||
-    (now.getMonth() + 1 === settings.annualWrappedMonth &&
-      now.getDate() >= settings.annualWrappedDay);
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1; // 1-12
+  const currentYm = `${currentYear}-${String(currentMonth).padStart(2, '0')}`;
+  const daysInCurrentMonth = new Date(currentYear, currentMonth, 0).getDate();
+  const daysLeftInMonth = Math.max(0, daysInCurrentMonth - now.getDate());
 
-  const periods: Array<{ key: string; label: string; kind: 'annual' | 'monthly' | 'all'; minutes: number }> = [];
+  const isAnnualSeason =
+    currentMonth > settings.annualWrappedMonth ||
+    (currentMonth === settings.annualWrappedMonth && now.getDate() >= settings.annualWrappedDay);
 
-  for (const y of years) {
-    if (!y.yr) continue;
-    periods.push({
-      key: `year-${y.yr}`,
-      label: `${y.yr} Annual Wrapped`,
-      kind: 'annual',
-      minutes: y.minutes
-    });
-  }
+  // Monthly Wrapped unlocks on the last 2 days of the month or once the month completes
+  const isMonthEndWindow = daysLeftInMonth <= 1;
 
   const monthNames = [
     'January', 'February', 'March', 'April', 'May', 'June',
     'July', 'August', 'September', 'October', 'November', 'December'
   ];
-  for (const m of months) {
-    if (!m.ym) continue;
-    const [yr, mo] = m.ym.split('-');
-    const label = `${monthNames[Number(mo) - 1] || mo} ${yr} Mini-Wrapped`;
-    periods.push({
-      key: `month-${m.ym}`,
-      label,
-      kind: 'monthly',
-      minutes: m.minutes
-    });
+
+  const periods: Array<{
+    key: string;
+    label: string;
+    kind: 'annual' | 'monthly';
+    minutes: number;
+    unlocked: boolean;
+  }> = [];
+
+  for (const y of years) {
+    if (!y.yr || y.minutes <= 0) continue;
+    const yrNum = Number(y.yr);
+    const unlocked = yrNum < currentYear || (yrNum === currentYear && isAnnualSeason);
+    if (unlocked) {
+      periods.push({
+        key: `year-${y.yr}`,
+        label: `${y.yr} Annual Wrapped`,
+        kind: 'annual',
+        minutes: y.minutes,
+        unlocked: true
+      });
+    }
   }
 
-  periods.push({
-    key: 'all-time',
-    label: 'All-Time Vault Wrapped',
-    kind: 'all',
-    minutes: years.reduce((acc, y) => acc + y.minutes, 0)
-  });
+  for (const m of months) {
+    if (!m.ym || m.minutes <= 0) continue;
+    const isPastMonth = m.ym < currentYm;
+    const unlocked = isPastMonth || (m.ym === currentYm && isMonthEndWindow);
+    if (unlocked) {
+      const [yr, mo] = m.ym.split('-');
+      const label = `${monthNames[Number(mo) - 1] || mo} ${yr} Wrapped`;
+      periods.push({
+        key: `month-${m.ym}`,
+        label,
+        kind: 'monthly',
+        minutes: m.minutes,
+        unlocked: true
+      });
+    }
+  }
+
+  // Compute next upcoming monthly & annual unlock countdown
+  const nextMonthDate = new Date(currentYear, currentMonth, 1);
+  const nextMonthDays = Math.max(
+    1,
+    Math.ceil((nextMonthDate.getTime() - now.getTime()) / 86400_000)
+  );
+  const nextMonthlyLabel = `${monthNames[currentMonth - 1]} ${currentYear} Wrapped`;
+
+  let nextAnnualDate = new Date(currentYear, settings.annualWrappedMonth - 1, settings.annualWrappedDay);
+  if (nextAnnualDate.getTime() <= now.getTime()) {
+    nextAnnualDate = new Date(currentYear + 1, settings.annualWrappedMonth - 1, settings.annualWrappedDay);
+  }
+  const nextAnnualDays = Math.max(
+    1,
+    Math.ceil((nextAnnualDate.getTime() - now.getTime()) / 86400_000)
+  );
+
+  // Ready milestone: prefer newly unlocked annual if in annual season, else most recent completed month
+  const readyPeriod = periods[0] || null;
 
   return {
-    isWrappedSeason,
+    isWrappedSeason: isAnnualSeason,
     annualWrappedMonth: settings.annualWrappedMonth,
     annualWrappedDay: settings.annualWrappedDay,
+    readyPeriod,
+    nextMonthly: {
+      label: nextMonthlyLabel,
+      daysRemaining: nextMonthDays,
+      unlockDate: `${nextMonthDate.getFullYear()}-${String(nextMonthDate.getMonth() + 1).padStart(2, '0')}-01`
+    },
+    nextAnnual: {
+      label: `${nextAnnualDate.getFullYear()} Annual Wrapped`,
+      daysRemaining: nextAnnualDays,
+      unlockDate: `${nextAnnualDate.getFullYear()}-${String(nextAnnualDate.getMonth() + 1).padStart(2, '0')}-${String(nextAnnualDate.getDate()).padStart(2, '0')}`
+    },
     periods
   };
 }

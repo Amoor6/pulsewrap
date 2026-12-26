@@ -9,8 +9,12 @@ export interface Track {
   duration_sec: number;
   file_size: number;
   cover_path: string | null;
+  audio_quality?: string | null;
   source_origin: 'local' | 'telegram' | 'upload' | 'mpris';
+  is_liked?: number;
+  liked_at?: string | null;
   playable: number;
+  has_lyrics?: number;
   play_count: number;
   listened_minutes: number;
 }
@@ -28,6 +32,7 @@ export interface Playlist {
   id: number;
   name: string;
   description: string | null;
+  cover_path: string | null;
   is_wrapped: number;
   wrapped_key: string | null;
   created_at: string;
@@ -46,6 +51,7 @@ export interface LibraryPayload {
   artists: Artist[];
   playlists: Playlist[];
   devices: DeviceInfo[];
+  countedReceiptIds?: string[];
 }
 
 export type StatsRange = 'today' | '7d' | '30d' | 'year' | 'all';
@@ -110,15 +116,65 @@ export interface DashboardStats {
 export interface WrappedPeriodOption {
   key: string;
   label: string;
-  kind: 'annual' | 'monthly' | 'all';
+  kind: 'annual' | 'monthly';
   minutes: number;
+  unlocked: boolean;
 }
 
 export interface WrappedPeriodsResponse {
   isWrappedSeason: boolean;
   annualWrappedMonth: number;
   annualWrappedDay: number;
+  readyPeriod: WrappedPeriodOption | null;
+  nextMonthly: {
+    label: string;
+    daysRemaining: number;
+    unlockDate: string;
+  };
+  nextAnnual: {
+    label: string;
+    daysRemaining: number;
+    unlockDate: string;
+  };
   periods: WrappedPeriodOption[];
+}
+
+export interface LyricsCandidate {
+  id: number;
+  trackName: string;
+  artistName: string;
+  albumName: string | null;
+  duration: number | null;
+  instrumental: boolean;
+  plainLyrics: string | null;
+  syncedLyrics: string | null;
+}
+
+export interface TrackLyricsPayload {
+  trackId: number;
+  plainLyrics: string | null;
+  syncedLyrics: string | null;
+  source: string | null;
+}
+
+export interface DuplicateTrackItem {
+  id: number;
+  title: string;
+  artist_id: number;
+  artist_name: string;
+  album: string | null;
+  cover_path: string | null;
+  audio_quality: string | null;
+  file_size: number;
+  duration_sec: number;
+  file_name: string;
+  play_count: number;
+}
+
+export interface DuplicateGroup {
+  normalized_title: string;
+  recommendedId: number;
+  tracks: DuplicateTrackItem[];
 }
 
 export interface WrappedReport {

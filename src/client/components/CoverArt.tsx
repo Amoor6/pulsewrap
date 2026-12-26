@@ -1,5 +1,7 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Music } from 'lucide-react';
+import { cacheCoverBlob, getCachedCoverUrl, getSyncCachedCoverUrl } from '../offlineDb';
+import { apiUrl } from '../serverConnection';
 
 const GRADIENTS = [
   'from-emerald-500 to-teal-700',
@@ -19,14 +21,66 @@ export function CoverArt({
   title: string;
   className?: string;
 }) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(() => getSyncCachedCoverUrl(coverPath));
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setFailed(false);
+
+    if (!coverPath) {
+      setBlobUrl(null);
+      return;
+    }
+
+    const syncHit = getSyncCachedCoverUrl(coverPath);
+    if (syncHit) {
+      setBlobUrl(syncHit);
+      return;
+    }
+
+    setBlobUrl(null);
+    void (async () => {
+      const cached = await getCachedCoverUrl(coverPath);
+      if (cancelled) return;
+      if (cached) {
+        setBlobUrl(cached);
+        setFailed(false);
+        return;
+      }
+      if (navigator.onLine) {
+        const fetched = await cacheCoverBlob(coverPath);
+        if (!cancelled && fetched) {
+          setBlobUrl(fetched);
+          setFailed(false);
+        }
+      }
+    })();
+
+    const onOnline = () => {
+      if (cancelled || !coverPath) return;
+      void cacheCoverBlob(coverPath).then((url) => {
+        if (!cancelled && url) {
+          setBlobUrl(url);
+          setFailed(false);
+        }
+      });
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('online', onOnline);
+    };
+  }, [coverPath]);
+
   const hash = Array.from(title || 'M').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
   const grad = GRADIENTS[hash % GRADIENTS.length];
+  const imgSrc = blobUrl || (coverPath ? apiUrl(`/api/covers/${coverPath}`) : null);
 
-  if (coverPath && !failed) {
+  if (imgSrc && !failed) {
     return (
       <img
-        src={`/api/covers/${coverPath}`}
+        src={imgSrc}
         alt={title}
         onError={() => setFailed(true)}
         className={`${className} object-cover bg-zinc-900 shrink-0`}

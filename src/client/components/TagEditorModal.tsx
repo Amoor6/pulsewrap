@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { AlertCircle, Check, X } from 'lucide-react';
 import type { Track } from '../types';
+import { apiFetch } from '../serverConnection';
 
 export function TagEditorModal({
   track,
@@ -44,7 +45,7 @@ export function TagEditorModal({
     setError(null);
     setSaving(true);
     try {
-      const res = await fetch(`/api/tracks/${track.id}`, {
+      const res = await apiFetch(`/api/tracks/${track.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

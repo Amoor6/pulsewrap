@@ -9,6 +9,7 @@
     "dev:client": "vite",
     "build": "vite build",
     "start": "node --import tsx src/server/index.ts",
+    "check:tracking": "npm run build && node scripts/check-tracking.mjs",
     "tracker": "node --import tsx src/tracker/mpris-daemon.ts",
     "setup:https": "bash scripts/setup-https.sh"
   },

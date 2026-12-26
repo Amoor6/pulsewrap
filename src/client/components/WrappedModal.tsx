@@ -13,6 +13,7 @@ import {
   X
 } from 'lucide-react';
 import type { WrappedPeriodsResponse, WrappedReport } from '../types';
+import { apiFetch, apiUrl } from '../serverConnection';
 import { getOfflineAudioEntry } from '../offlineDb';
 import { CoverArt } from './CoverArt';
 
@@ -196,18 +197,20 @@ async function generateWrappedPngBlob(report: WrappedReport): Promise<Blob> {
 }
 
 export function WrappedModal({
+  initialPeriod,
   onClose,
   onPlaylistCreated,
   pauseMainPlayer,
   onNotify
 }: {
+  initialPeriod?: string;
   onClose: () => void;
   onPlaylistCreated: (playlistId: number) => void;
   pauseMainPlayer: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [periodsData, setPeriodsData] = useState<WrappedPeriodsResponse | null>(null);
-  const [selectedPeriod, setSelectedPeriod] = useState<string>('all-time');
+  const [selectedPeriod, setSelectedPeriod] = useState<string>(initialPeriod || '');
   const [report, setReport] = useState<WrappedReport | null>(null);
   const [slideIdx, setSlideIdx] = useState(0);
   const [muted, setMuted] = useState(false);
@@ -221,15 +224,19 @@ export function WrappedModal({
     pauseMainPlayer();
     void (async () => {
       try {
-        const res = await fetch('/api/wrapped/periods');
+        const res = await apiFetch('/api/wrapped/periods');
         if (res.ok) {
           const json = (await res.json()) as WrappedPeriodsResponse;
           setPeriodsData(json);
-          const firstWithData = json.periods.find((p) => p.minutes > 0) || json.periods[0];
-          if (firstWithData) setSelectedPeriod(firstWithData.key);
+          if (initialPeriod && json.periods.some((p) => p.key === initialPeriod)) {
+            setSelectedPeriod(initialPeriod);
+          } else {
+            const firstWithData = json.periods.find((p) => p.minutes > 0) || json.periods[0];
+            if (firstWithData) setSelectedPeriod(firstWithData.key);
+          }
         }
       } catch {
-        // fallback to all-time
+        // ignore offline
       }
     })();
 
@@ -237,14 +244,15 @@ export function WrappedModal({
       if (clipAudioRef.current) clipAudioRef.current.pause();
       if (clipBlobUrlRef.current) URL.revokeObjectURL(clipBlobUrlRef.current);
     };
-  }, []);
+  }, [initialPeriod]);
 
   useEffect(() => {
+    if (!selectedPeriod) return;
     void (async () => {
       setSlideIdx(0);
       setPlaylistSavedId(null);
       try {
-        const res = await fetch(`/api/wrapped?period=${encodeURIComponent(selectedPeriod)}`);
+        const res = await apiFetch(`/api/wrapped?period=${encodeURIComponent(selectedPeriod)}`);
         if (res.ok) {
           setReport((await res.json()) as WrappedReport);
         }
@@ -279,7 +287,7 @@ export function WrappedModal({
         clipBlobUrlRef.current = url;
         audio.src = url;
       } else {
-        audio.src = `/api/stream/${chosen.id}`;
+        audio.src = apiUrl(`/api/stream/${chosen.id}`);
       }
       audio.volume = 0.55;
       const jumpSec = chosen.duration_sec > 60 ? Math.floor(chosen.duration_sec * 0.28) : 0;
@@ -303,7 +311,7 @@ export function WrappedModal({
   const handleSaveTopPlaylist = async () => {
     if (!report || !report.playlistTrackIds.length) return;
     try {
-      const res = await fetch('/api/playlists/wrapped', {
+      const res = await apiFetch('/api/playlists/wrapped', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -384,17 +392,21 @@ export function WrappedModal({
           </div>
 
           <div className="flex items-center justify-between gap-2 min-w-0">
-            <select
-              value={selectedPeriod}
-              onChange={(e) => setSelectedPeriod(e.target.value)}
-              className="min-w-0 max-w-[65%] truncate px-3 py-1.5 rounded-xl bg-black/40 border border-white/15 text-xs font-semibold text-white backdrop-blur-md"
-            >
-              {(periodsData?.periods || [{ key: 'all-time', label: 'All-Time Wrapped' }]).map((p) => (
-                <option key={p.key} value={p.key} className="bg-zinc-900 text-white">
-                  {p.label}
-                </option>
-              ))}
-            </select>
+            {periodsData && periodsData.periods.length > 0 ? (
+              <select
+                value={selectedPeriod}
+                onChange={(e) => setSelectedPeriod(e.target.value)}
+                className="min-w-0 max-w-[65%] truncate px-3 py-1.5 rounded-xl bg-black/40 border border-white/15 text-[16px] sm:text-xs font-semibold text-white backdrop-blur-md"
+              >
+                {periodsData.periods.map((p) => (
+                  <option key={p.key} value={p.key} className="bg-zinc-900 text-white">
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="text-xs font-semibold text-zinc-300 truncate">Monthly &amp; Annual Wrapped</span>
+            )}
 
             <div className="flex items-center gap-1.5 shrink-0">
               <button

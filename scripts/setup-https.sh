@@ -15,10 +15,26 @@ fi
 cp "$CAROOT/rootCA.pem" "$CERTS_DIR/rootCA.pem"
 
 HOST_NAME="$(hostname)"
+
+# Preserve previously signed LAN IPs so switching between home Wi-Fi, work Wi-Fi,
+# and hotspot never breaks existing iPhone trust for earlier networks.
+EXISTING_IPS=""
+if [[ -f "$CERTS_DIR/server.pem" ]]; then
+  EXISTING_IPS=$(openssl x509 -in "$CERTS_DIR/server.pem" -noout -ext subjectAltName 2>/dev/null \
+    | grep -oP '(?<=IP Address:)\d+(\.\d+){3}' \
+    | grep -vE '^(127\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|198\.18\.)' || true)
+fi
+
 LAN_IPS=$(ip -4 addr show | grep -oP '(?<=inet\s)\d+(\.\d+){3}' | grep -vE '^(127\.|172\.(1[6-9]|2[0-9]|3[0-1])\.|198\.18\.)' || true)
 
+# Always include default Linux/Omarchy hotspot gateway (10.42.0.1) plus any extra CLI args
+ALL_IPS=$(printf "%s\n%s\n10.42.0.1\n%s\n" "$EXISTING_IPS" "$LAN_IPS" "$(printf "%s\n" "$@")" \
+  | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' \
+  | grep -v '^127\.' \
+  | sort -u)
+
 SAN_LIST="DNS:localhost,DNS:${HOST_NAME},DNS:${HOST_NAME}.local,IP:127.0.0.1"
-for ip in $LAN_IPS; do
+for ip in $ALL_IPS; do
   SAN_LIST="${SAN_LIST},IP:${ip}"
 done
 

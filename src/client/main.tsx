@@ -3,19 +3,15 @@ import ReactDOM from 'react-dom/client';
 import { App } from './App';
 import './index.css';
 
-// Force immediate Service Worker update so iOS Safari picks up new UI & icons right away
+// Check for new builds without interrupting the open player's audio session.
 if ('serviceWorker' in navigator) {
-  let refreshing = false;
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (refreshing) return;
-    refreshing = true;
-    window.location.reload();
-  });
-  void navigator.serviceWorker.getRegistrations().then((regs) => {
-    for (const reg of regs) {
-      void reg.update();
-    }
-  });
+  const updateWorker = () => {
+    void navigator.serviceWorker.getRegistration()
+      .then((registration) => registration?.update())
+      .catch(() => {});
+  };
+  updateWorker();
+  window.addEventListener('online', updateWorker);
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

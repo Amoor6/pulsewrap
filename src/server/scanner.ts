@@ -4,7 +4,7 @@ import path from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
 import { loadSettings } from './config.js';
 import { db } from './db.js';
-import { indexAudioFile } from './metadata.js';
+import { computeFileQuality, indexAudioFile } from './metadata.js';
 
 const AUDIO_EXTENSIONS = new Set([
   '.mp3',
@@ -83,7 +83,7 @@ export function pruneMissingFiles(): number {
   return pruned;
 }
 
-function detectOrigin(filePath: string, musicDir: string): 'local' | 'telegram' | 'upload' {
+export function detectOrigin(filePath: string, musicDir: string): 'local' | 'telegram' | 'upload' {
   const lower = filePath.toLowerCase();
   if (lower.includes('telegram desktop') || lower.includes('telegramexport')) {
     return 'telegram';
@@ -92,6 +92,24 @@ function detectOrigin(filePath: string, musicDir: string): 'local' | 'telegram' 
   if (rel === 'telegram') return 'telegram';
   if (rel === 'uploads') return 'upload';
   return 'local';
+}
+
+export function reconcileTrackOrigins(): number {
+  const settings = loadSettings();
+  const rows = db
+    .prepare('SELECT id, file_path, source_origin FROM tracks WHERE file_path IS NOT NULL')
+    .all() as Array<{ id: number; file_path: string; source_origin: string }>;
+
+  const updateOrigin = db.prepare('UPDATE tracks SET source_origin = ? WHERE id = ?');
+  let updated = 0;
+  for (const row of rows) {
+    const expected = detectOrigin(row.file_path, settings.musicDir);
+    if (row.source_origin !== expected) {
+      updateOrigin.run(expected, row.id);
+      updated++;
+    }
+  }
+  return updated;
 }
 
 async function walkDirectory(dir: string, files: string[] = []): Promise<string[]> {
@@ -107,6 +125,22 @@ async function walkDirectory(dir: string, files: string[] = []): Promise<string[
     }
   }
   return files;
+}
+
+export async function backfillAudioQuality(): Promise<number> {
+  const rows = db
+    .prepare('SELECT id, file_path FROM tracks WHERE file_path IS NOT NULL AND (audio_quality IS NULL OR audio_quality = \'\')')
+    .all() as Array<{ id: number; file_path: string }>;
+  const upd = db.prepare('UPDATE tracks SET audio_quality = ? WHERE id = ?');
+  let count = 0;
+  for (const row of rows) {
+    const q = await computeFileQuality(row.file_path);
+    if (q) {
+      upd.run(q, row.id);
+      count++;
+    }
+  }
+  return count;
 }
 
 export async function scanLibraryNow(): Promise<{
@@ -137,6 +171,8 @@ export async function scanLibraryNow(): Promise<{
       if (id) indexed++;
     }
     const prunedAfter = pruneMissingFiles();
+    reconcileTrackOrigins();
+    await backfillAudioQuality();
     return {
       scanned: audioFiles.length,
       indexed,
@@ -155,6 +191,7 @@ export async function startLibraryWatcher(): Promise<void> {
 
   if (watcher && currentWatchKey === key) {
     pruneMissingFiles();
+    reconcileTrackOrigins();
     return;
   }
   if (watcher) {
