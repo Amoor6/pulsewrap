@@ -340,6 +340,101 @@ export function DashboardView({
         </div>
       </div>
 
+      {/* When You Listen: 24-Hour Clock & Weekday Rhythm */}
+      {(stats?.hourlyClock?.some((h) => h.minutes > 0) ||
+        stats?.weekdayActivity?.some((w) => w.minutes > 0)) && (() => {
+        const hourly = stats?.hourlyClock || [];
+        const weekdays = stats?.weekdayActivity || [];
+        const maxHour = Math.max(1, ...hourly.map((h) => h.minutes));
+        const maxWd = Math.max(1, ...weekdays.map((w) => w.minutes));
+        const peakHour = hourly.reduce((best, h) => (h.minutes > best.minutes ? h : best), { hour: 0, minutes: 0 });
+        const peakWd = weekdays.reduce(
+          (best, w) => (w.minutes > best.minutes ? w : best),
+          { weekday: 0, label: '—', minutes: 0, plays: 0 }
+        );
+        return (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
+            <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h3 className="text-sm font-semibold text-white">24-Hour Listening Clock</h3>
+                <span className="text-[11px] text-emerald-300 font-semibold tabular-nums">
+                  Peak: {String(peakHour.hour).padStart(2, '0')}:00
+                </span>
+              </div>
+              <div className="flex items-end gap-1 h-24 pt-1">
+                {hourly.map((h) => {
+                  const pct = Math.max(h.minutes > 0 ? 12 : 4, Math.round((h.minutes / maxHour) * 100));
+                  return (
+                    <div
+                      key={h.hour}
+                      className="flex-1 h-full flex items-end"
+                      title={`${String(h.hour).padStart(2, '0')}:00 — ${h.minutes} min`}
+                    >
+                      <div
+                        style={{ height: `${pct}%` }}
+                        className={`w-full rounded-t transition-all ${
+                          h.minutes > 0
+                            ? h.hour === peakHour.hour
+                              ? 'bg-emerald-400'
+                              : 'bg-indigo-500/75'
+                            : 'bg-zinc-800/70'
+                        }`}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex justify-between text-[10px] text-zinc-500 mt-1.5 tabular-nums">
+                <span>00:00</span>
+                <span>06:00</span>
+                <span>12:00</span>
+                <span>18:00</span>
+                <span>23:00</span>
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">
+              <div className="flex items-center justify-between gap-2 mb-3">
+                <h3 className="text-sm font-semibold text-white">Weekly Rhythm</h3>
+                <span className="text-[11px] text-indigo-300 font-semibold">
+                  Top day: {peakWd.label} ({peakWd.minutes}m)
+                </span>
+              </div>
+              <div className="flex items-end gap-2 h-24 pt-1">
+                {weekdays.map((w) => {
+                  const pct = Math.max(w.minutes > 0 ? 14 : 6, Math.round((w.minutes / maxWd) * 100));
+                  return (
+                    <div
+                      key={w.weekday}
+                      className="flex-1 h-full flex flex-col items-center justify-end gap-1"
+                      title={`${w.label}: ${w.minutes} min (${w.plays} plays)`}
+                    >
+                      <div
+                        style={{ height: `${pct}%` }}
+                        className={`w-full rounded-t-md transition-all ${
+                          w.minutes > 0
+                            ? w.weekday === peakWd.weekday
+                              ? 'bg-emerald-400'
+                              : 'bg-emerald-600/70'
+                            : 'bg-zinc-800/70'
+                        }`}
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="flex justify-between text-[11px] text-zinc-400 mt-1.5">
+                {weekdays.map((w) => (
+                  <span key={w.weekday} className="flex-1 text-center">
+                    {w.label}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Top Artists & Top Songs */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
         <div className="rounded-2xl bg-zinc-900/75 border border-zinc-800/80 p-4 sm:p-5 min-w-0">

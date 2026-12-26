@@ -259,6 +259,42 @@ export function getDashboardStats(range: StatsRange = '30d') {
     `)
     .all();
 
+  const rawHourly = db
+    .prepare(`
+      SELECT
+        CAST(strftime('%H', datetime(ps.started_at, 'localtime')) AS INTEGER) AS hour,
+        ROUND(SUM(ps.active_seconds) / 60.0, 1) AS minutes
+      FROM play_sessions ps
+      ${whereClause}
+      GROUP BY hour
+    `)
+    .all(...params) as Array<{ hour: number; minutes: number }>;
+  const hourlyMap = new Map(rawHourly.map((r) => [r.hour, r.minutes]));
+  const hourlyClock = Array.from({ length: 24 }, (_, hour) => ({
+    hour,
+    minutes: hourlyMap.get(hour) || 0
+  }));
+
+  const rawWeekdays = db
+    .prepare(`
+      SELECT
+        CAST(strftime('%w', datetime(ps.started_at, 'localtime')) AS INTEGER) AS weekday,
+        ROUND(SUM(ps.active_seconds) / 60.0, 1) AS minutes,
+        SUM(ps.counted_as_play) AS plays
+      FROM play_sessions ps
+      ${whereClause}
+      GROUP BY weekday
+    `)
+    .all(...params) as Array<{ weekday: number; minutes: number; plays: number }>;
+  const wdMap = new Map(rawWeekdays.map((r) => [r.weekday, r]));
+  const wdLabels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const weekdayActivity = wdLabels.map((label, weekday) => ({
+    weekday,
+    label,
+    minutes: wdMap.get(weekday)?.minutes || 0,
+    plays: wdMap.get(weekday)?.plays || 0
+  }));
+
   return {
     range,
     summary: {
@@ -275,6 +311,8 @@ export function getDashboardStats(range: StatsRange = '30d') {
       longestStreakDays: streaks.longestStreakDays
     },
     dailyActivity,
+    hourlyClock,
+    weekdayActivity,
     topArtists,
     topTracks,
     topGenres,

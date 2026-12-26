@@ -270,6 +270,8 @@ export async function indexAudioFile(
   let album: string | null = null;
   let genre: string | null = null;
   let releaseYear: number | null = null;
+  let trackNumber: number | null = null;
+  let discNumber: number | null = null;
   let durationSec = 0;
   let coverFilename: string | null = null;
   let audioQuality: string | null = null;
@@ -281,6 +283,8 @@ export async function indexAudioFile(
     album = cleanText(meta.common.album) || null;
     genre = meta.common.genre?.[0] ? cleanText(meta.common.genre[0]) : null;
     releaseYear = meta.common.year || null;
+    trackNumber = meta.common.track?.no || null;
+    discNumber = meta.common.disk?.no || null;
     durationSec = meta.format.duration || 0;
     audioQuality = formatAudioQuality(filePath, meta.format);
 
@@ -322,6 +326,8 @@ export async function indexAudioFile(
         album = COALESCE(?, album),
         genre = COALESCE(?, genre),
         release_year = COALESCE(?, release_year),
+        track_number = COALESCE(?, track_number),
+        disc_number = COALESCE(?, disc_number),
         cover_path = COALESCE(?, cover_path),
         audio_quality = COALESCE(?, audio_quality),
         source_origin = ?
@@ -329,7 +335,7 @@ export async function indexAudioFile(
     `).run(
       filePath, size, hash,
       durationSec, durationSec,
-      album, genre, releaseYear, coverFilename, audioQuality, origin,
+      album, genre, releaseYear, trackNumber, discNumber, coverFilename, audioQuality, origin,
       placeholder.id
     );
     trackId = placeholder.id;
@@ -347,12 +353,12 @@ export async function indexAudioFile(
     const res = db
       .prepare(`
         INSERT INTO tracks (
-          title, normalized_title, artist_id, album, genre, release_year,
+          title, normalized_title, artist_id, album, genre, release_year, track_number, disc_number,
           duration_sec, file_path, file_size, file_hash, cover_path, audio_quality, source_origin
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
-        title, normTitle, artistId, album, genre, releaseYear,
+        title, normTitle, artistId, album, genre, releaseYear, trackNumber, discNumber,
         durationSec, filePath, size, hash, coverFilename, audioQuality, origin
       );
     trackId = Number(res.lastInsertRowid);

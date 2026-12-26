@@ -100,6 +100,15 @@ if (!trackCols.has('is_liked')) {
 if (!trackCols.has('liked_at')) {
   db.exec('ALTER TABLE tracks ADD COLUMN liked_at TEXT');
 }
+if (!trackCols.has('track_number')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN track_number INTEGER');
+}
+if (!trackCols.has('disc_number')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN disc_number INTEGER');
+}
+if (!trackCols.has('lyrics_offset_ms')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN lyrics_offset_ms INTEGER NOT NULL DEFAULT 0');
+}
 
 const playlistCols = new Set(
   (db.prepare('PRAGMA table_info(playlists)').all() as Array<{ name: string }>).map((c) => c.name)

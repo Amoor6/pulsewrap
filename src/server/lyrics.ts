@@ -16,6 +16,7 @@ export interface TrackLyricsPayload {
   plainLyrics: string | null;
   syncedLyrics: string | null;
   source: string | null;
+  offsetMs: number;
 }
 
 const LRCLIB_HEADERS = {
@@ -24,13 +25,14 @@ const LRCLIB_HEADERS = {
 
 export function getStoredLyrics(trackId: number): TrackLyricsPayload | null {
   const row = db
-    .prepare('SELECT id, lyrics_plain, lyrics_synced, lyrics_source FROM tracks WHERE id = ?')
+    .prepare('SELECT id, lyrics_plain, lyrics_synced, lyrics_source, lyrics_offset_ms FROM tracks WHERE id = ?')
     .get(trackId) as
     | {
         id: number;
         lyrics_plain: string | null;
         lyrics_synced: string | null;
         lyrics_source: string | null;
+        lyrics_offset_ms: number | null;
       }
     | undefined;
   if (!row) return null;
@@ -38,8 +40,15 @@ export function getStoredLyrics(trackId: number): TrackLyricsPayload | null {
     trackId: row.id,
     plainLyrics: row.lyrics_plain,
     syncedLyrics: row.lyrics_synced,
-    source: row.lyrics_source
+    source: row.lyrics_source,
+    offsetMs: row.lyrics_offset_ms || 0
   };
+}
+
+export function saveLyricsOffset(trackId: number, offsetMs: number): number {
+  const clamped = Math.max(-30000, Math.min(30000, Math.round(offsetMs)));
+  db.prepare('UPDATE tracks SET lyrics_offset_ms = ? WHERE id = ?').run(clamped, trackId);
+  return clamped;
 }
 
 export function saveTrackLyrics(
@@ -109,7 +118,7 @@ export async function searchLrclib(params: {
 export async function autoFetchTrackLyrics(trackId: number): Promise<TrackLyricsPayload | null> {
   const track = db
     .prepare(`
-      SELECT t.id, t.title, t.album, t.duration_sec, t.lyrics_plain, t.lyrics_synced, t.lyrics_source, a.name AS artist_name
+      SELECT t.id, t.title, t.album, t.duration_sec, t.lyrics_plain, t.lyrics_synced, t.lyrics_source, t.lyrics_offset_ms, a.name AS artist_name
       FROM tracks t
       JOIN artists a ON a.id = t.artist_id
       WHERE t.id = ?
@@ -123,6 +132,7 @@ export async function autoFetchTrackLyrics(trackId: number): Promise<TrackLyrics
         lyrics_plain: string | null;
         lyrics_synced: string | null;
         lyrics_source: string | null;
+        lyrics_offset_ms: number | null;
         artist_name: string;
       }
     | undefined;
@@ -135,7 +145,8 @@ export async function autoFetchTrackLyrics(trackId: number): Promise<TrackLyrics
       trackId: track.id,
       plainLyrics: track.lyrics_plain,
       syncedLyrics: track.lyrics_synced,
-      source: track.lyrics_source
+      source: track.lyrics_source,
+      offsetMs: track.lyrics_offset_ms || 0
     };
   }
 
@@ -166,7 +177,8 @@ export async function autoFetchTrackLyrics(trackId: number): Promise<TrackLyrics
             trackId,
             plainLyrics: hit.plainLyrics || null,
             syncedLyrics: hit.syncedLyrics || null,
-            source: 'lrclib'
+            source: 'lrclib',
+            offsetMs: track.lyrics_offset_ms || 0
           };
         }
       }
@@ -199,7 +211,8 @@ export async function autoFetchTrackLyrics(trackId: number): Promise<TrackLyrics
       trackId,
       plainLyrics: best.plainLyrics,
       syncedLyrics: best.syncedLyrics,
-      source: 'lrclib'
+      source: 'lrclib',
+      offsetMs: track.lyrics_offset_ms || 0
     };
   }
 
@@ -207,6 +220,7 @@ export async function autoFetchTrackLyrics(trackId: number): Promise<TrackLyrics
     trackId,
     plainLyrics: null,
     syncedLyrics: null,
-    source: null
+    source: null,
+    offsetMs: track.lyrics_offset_ms || 0
   };
 }

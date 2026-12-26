@@ -11,8 +11,10 @@ import {
   Clock,
   CloudDownload,
   Copy,
+  Disc3,
   Download,
   Edit3,
+  Flame,
   FolderSync,
   HardDriveDownload,
   Heart,
@@ -36,6 +38,8 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
+  Sparkles,
   Square,
   Trash2,
   Upload,
@@ -74,11 +78,23 @@ import {
 } from './offlineDb';
 import { listenedSeconds, type ListeningSample } from './listeningClock';
 import {
+  applyEqToAudioElement,
+  EQ_BANDS,
+  EQ_PRESETS,
+  isIOSDevice,
+  loadEqConfig,
+  resumeEqContextIfAttached,
+  saveEqConfig,
+  type EqConfig,
+  type EqPresetId
+} from './audioEq';
+import {
   apiFetch,
   apiUrl,
   discoverServerConnection,
   getActiveConnectionLabel
 } from './serverConnection';
+import { AlbumsView } from './components/AlbumsView';
 import { ArtistsView } from './components/ArtistsView';
 import { AssignArtistModal } from './components/AssignArtistModal';
 import { CoverArt } from './components/CoverArt';
@@ -224,8 +240,14 @@ export function App() {
   const [connectionLabel, setConnectionLabel] = useState<string>(() => getActiveConnectionLabel());
   const [search, setSearch] = useState('');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
-  const [selectedPlaylistId, setSelectedPlaylistId] = useState<number | 'liked' | 'recent' | null>(null);
+  const [librarySubView, setLibrarySubView] = useState<'songs' | 'albums'>('songs');
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<number | 'liked' | 'recent' | 'top' | 'gems' | null>(null);
   const [genreFilter, setGenreFilter] = useState<string>('all');
+  const [eqConfig, setEqConfig] = useState<EqConfig>(() => loadEqConfig());
+  const [eqOpen, setEqOpen] = useState(false);
+  const desktopEqSupported = useMemo(() => !isIOSDevice(), []);
+  const preloadAudioRef = useRef<HTMLAudioElement | null>(null);
+  const preloadedTrackRef = useRef<{ trackId: number; blobUrl: string | null } | null>(null);
   const [selectMode, setSelectMode] = useState(false);
   const [selectedTrackIds, setSelectedTrackIds] = useState<Set<number>>(new Set());
   const [batchPlaylistPickerOpen, setBatchPlaylistPickerOpen] = useState(false);
@@ -327,16 +349,17 @@ export function App() {
     setActionTrack(track);
   };
   useEffect(() => {
-    if (!actionTrack && !upNextOpen && !sleepTimerOpen) return;
+    if (!actionTrack && !upNextOpen && !sleepTimerOpen && !eqOpen) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       setActionTrack(null);
       setUpNextOpen(false);
       setSleepTimerOpen(false);
+      setEqOpen(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [actionTrack, upNextOpen, sleepTimerOpen]);
+  }, [actionTrack, upNextOpen, sleepTimerOpen, eqOpen]);
   const [editingTrack, setEditingTrack] = useState<Track | null>(null);
   const [assigningArtistTrack, setAssigningArtistTrack] = useState<Track | null>(null);
   const [selectedArtistId, setSelectedArtistId] = useState<number | null>(null);
@@ -736,9 +759,15 @@ export function App() {
       }
 
       if (offlineEntry) {
-        const blobUrl = URL.createObjectURL(offlineEntry.blob);
-        activeBlobUrlRef.current = blobUrl;
-        audio.src = blobUrl;
+        if (preloadedTrackRef.current?.trackId === trackId && preloadedTrackRef.current.blobUrl) {
+          activeBlobUrlRef.current = preloadedTrackRef.current.blobUrl;
+          audio.src = preloadedTrackRef.current.blobUrl;
+          preloadedTrackRef.current = null;
+        } else {
+          const blobUrl = URL.createObjectURL(offlineEntry.blob);
+          activeBlobUrlRef.current = blobUrl;
+          audio.src = blobUrl;
+        }
       } else {
         audio.src = apiUrl(`/api/stream/${trackId}`);
       }
@@ -867,6 +896,14 @@ export function App() {
     if (!audio) return;
     audio.playbackRate = playbackRate;
   }, [playbackRate]);
+
+  // Apply opt-in desktop EQ (strictly no-op on iOS or when flat)
+  useEffect(() => {
+    saveEqConfig(eqConfig);
+    const audio = audioRef.current;
+    if (!audio || !desktopEqSupported) return;
+    applyEqToAudioElement(audio, eqConfig);
+  }, [desktopEqSupported, eqConfig]);
 
   // Persist playback preferences & position on state change and pagehide
   useEffect(() => {
@@ -1151,7 +1188,7 @@ export function App() {
         togglePlayPause();
         return;
       }
-      if (event.key === 'ArrowRight') {
+      if (event.key === 'ArrowRight' && (event.shiftKey || nowPlayingExpanded)) {
         if (!currentTrackId) return;
         event.preventDefault();
         if (event.shiftKey) {
@@ -1164,7 +1201,7 @@ export function App() {
         }
         return;
       }
-      if (event.key === 'ArrowLeft') {
+      if (event.key === 'ArrowLeft' && (event.shiftKey || nowPlayingExpanded)) {
         if (!currentTrackId) return;
         event.preventDefault();
         if (event.shiftKey) {
@@ -1176,13 +1213,14 @@ export function App() {
         }
         return;
       }
-      if (event.key === 'ArrowUp') {
+      // Shift+Up / Shift+Down (or +/-) adjusts volume without hijacking plain arrow-key page scrolling on PC
+      if ((event.key === 'ArrowUp' && event.shiftKey) || event.key === '+' || event.key === '=') {
         event.preventDefault();
         setMuted(false);
         setVolume((v) => Math.min(1, Math.round((v + 0.05) * 100) / 100));
         return;
       }
-      if (event.key === 'ArrowDown') {
+      if ((event.key === 'ArrowDown' && event.shiftKey) || event.key === '-') {
         event.preventDefault();
         setVolume((v) => Math.max(0, Math.round((v - 0.05) * 100) / 100));
         return;
@@ -1204,7 +1242,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentTrack, currentTrackId, duration, playNext, playPrev, seekPlayback, toggleLikeTrack, togglePlayPause]);
+  }, [currentTrack, currentTrackId, duration, nowPlayingExpanded, playNext, playPrev, seekPlayback, toggleLikeTrack, togglePlayPause]);
 
   const availableTracks = useMemo(
     () => tracksWithLocalPlays.filter((t) => Boolean(t.playable) || offlineIds.has(t.id)),
@@ -1257,6 +1295,21 @@ export function App() {
     [availableTracks]
   );
 
+  const topPlayedTracks = useMemo(
+    () =>
+      availableTracks
+        .filter((t) => t.play_count > 0)
+        .sort((a, b) => b.play_count - a.play_count || b.listened_minutes - a.listened_minutes),
+    [availableTracks]
+  );
+
+  const forgottenGems = useMemo(() => {
+    const thirtyDaysAgoIso = new Date(Date.now() - 30 * 86400_000).toISOString();
+    return availableTracks.filter(
+      (t) => t.play_count === 0 || (t.last_played_at && t.last_played_at < thirtyDaysAgoIso)
+    );
+  }, [availableTracks]);
+
   const availableGenres = useMemo(() => {
     const set = new Set<string>();
     for (const t of availableTracks) {
@@ -1277,6 +1330,49 @@ export function App() {
     return activeQueue.filter((id) => id !== currentTrackId);
   }, [canPlayTrack, currentTrackId, queueIds]);
 
+  // Near-gapless Next-Track Preloading when current track passes 75% or enters final 20s
+  useEffect(() => {
+    if (!isPlaying || !currentTrackId || !Number.isFinite(duration) || duration <= 5) return;
+    if (currentTime < duration * 0.75 && duration - currentTime > 20) return;
+
+    const nextId =
+      repeatMode === 'one'
+        ? null
+        : upNext.find(canPlayTrack) ?? upcomingQueue[0] ?? null;
+    if (!nextId || nextId === currentTrackId || preloadedTrackRef.current?.trackId === nextId) return;
+
+    let cancelled = false;
+    void (async () => {
+      if (!preloadAudioRef.current) {
+        const el = new Audio();
+        el.preload = 'auto';
+        el.muted = true;
+        preloadAudioRef.current = el;
+      }
+      const preloader = preloadAudioRef.current;
+      if (preloadedTrackRef.current?.blobUrl) {
+        URL.revokeObjectURL(preloadedTrackRef.current.blobUrl);
+        preloadedTrackRef.current = null;
+      }
+      const entry = await getOfflineAudioEntry(nextId).catch(() => undefined);
+      if (cancelled) return;
+      if (entry) {
+        const url = URL.createObjectURL(entry.blob);
+        preloadedTrackRef.current = { trackId: nextId, blobUrl: url };
+        preloader.src = url;
+        preloader.load();
+      } else if (!offlineRef.current && navigator.onLine) {
+        preloadedTrackRef.current = { trackId: nextId, blobUrl: null };
+        preloader.src = apiUrl(`/api/stream/${nextId}`);
+        preloader.load();
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [canPlayTrack, currentTime, currentTrackId, duration, isPlaying, repeatMode, upNext, upcomingQueue]);
+
   const visibleTracks = useMemo(() => {
     let list = availableTracks;
     if (selectedPlaylistId === 'liked') {
@@ -1287,6 +1383,15 @@ export function App() {
       list = list
         .filter((t) => Boolean(t.last_played_at))
         .sort((a, b) => (b.last_played_at || '').localeCompare(a.last_played_at || ''));
+    } else if (selectedPlaylistId === 'top') {
+      list = list
+        .filter((t) => t.play_count > 0)
+        .sort((a, b) => b.play_count - a.play_count || b.listened_minutes - a.listened_minutes);
+    } else if (selectedPlaylistId === 'gems') {
+      const thirtyDaysAgoIso = new Date(Date.now() - 30 * 86400_000).toISOString();
+      list = list.filter(
+        (t) => t.play_count === 0 || (t.last_played_at && t.last_played_at < thirtyDaysAgoIso)
+      );
     } else if (typeof selectedPlaylistId === 'number') {
       const pl = catalog.playlists.find((p) => p.id === selectedPlaylistId);
       if (pl) {
@@ -1782,7 +1887,7 @@ export function App() {
   const progressPercent = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
   return (
-    <div className="min-h-screen w-full max-w-[100vw] overflow-x-hidden bg-zinc-950 text-zinc-100 flex flex-col pb-40 md:pb-28">
+    <div className="min-h-screen w-full max-w-full overflow-x-clip bg-zinc-950 text-zinc-100 flex flex-col pb-40 md:pb-28">
       <audio
         ref={audioRef}
         onLoadedMetadata={(e) => {
@@ -1806,6 +1911,7 @@ export function App() {
           updateMediaPositionState();
         }}
         onPlay={() => {
+          if (audioRef.current) resumeEqContextIfAttached(audioRef.current);
           checkpointListening(false, true);
           updateMediaPositionState();
         }}
@@ -1990,6 +2096,62 @@ export function App() {
         )}
         {tab === 'library' && (
           <div className="animate-fade-up space-y-4 min-w-0">
+            {/* Songs | Albums Sub-View Switcher */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1 bg-zinc-900/90 p-1 rounded-2xl border border-zinc-800/90">
+                <button
+                  type="button"
+                  onClick={() => setLibrarySubView('songs')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                    librarySubView === 'songs'
+                      ? 'bg-zinc-800 text-white shadow-sm'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <Library className="w-3.5 h-3.5" /> Songs
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLibrarySubView('albums')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                    librarySubView === 'albums'
+                      ? 'bg-zinc-800 text-white shadow-sm'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  <Disc3 className="w-3.5 h-3.5" /> Albums
+                </button>
+              </div>
+              {desktopEqSupported && (
+                <button
+                  type="button"
+                  onClick={() => setEqOpen(true)}
+                  className={`hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                    eqConfig.preset !== 'flat'
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-white'
+                  }`}
+                  title="Desktop Equalizer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>EQ{eqConfig.preset !== 'flat' ? `: ${eqConfig.preset === 'custom' ? 'Custom' : EQ_PRESETS[eqConfig.preset].label}` : ''}</span>
+                </button>
+              )}
+            </div>
+
+            {librarySubView === 'albums' ? (
+              <AlbumsView
+                tracks={availableTracks}
+                currentTrackId={currentTrackId}
+                isPlaying={isPlaying}
+                offlineIds={offlineIds}
+                onPlayTrack={(id, q) => void playTrack(id, q)}
+                onOpenTrackMenu={openTrackMenu}
+                onQueueTrack={enqueueNext}
+                onDownloadAlbum={(albumTracks) => void handleDownloadVisibleOffline(albumTracks)}
+              />
+            ) : (
+            <>
             {/* Search & Compact Quick Actions */}
             <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center min-w-0">
               <div className="relative flex-1 min-w-0">
@@ -2058,8 +2220,16 @@ export function App() {
               </div>
             </div>
 
-            {/* Clean Horizontal Filter & Playlist Strip (Hidden Scrollbar) */}
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 min-w-0">
+            {/* Clean Horizontal Filter & Playlist Strip (Wheel-Scrollable on PC, Hidden Scrollbar) */}
+            <div
+              onWheel={(e) => {
+                if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.currentTarget.scrollWidth > e.currentTarget.clientWidth) {
+                  e.currentTarget.scrollLeft += e.deltaY;
+                  e.preventDefault();
+                }
+              }}
+              className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5 min-w-0"
+            >
               {(
                 [
                   { key: 'all', label: `All (${availableTracks.length})` },
@@ -2122,6 +2292,42 @@ export function App() {
                   <Clock className="w-3.5 h-3.5 shrink-0" />
                   <span>Recent</span>
                   <span className="opacity-80">({recentTracks.length})</span>
+                </button>
+              )}
+
+              {topPlayedTracks.length > 0 && (
+                <button
+                  type="button"
+                  aria-label="Most Played"
+                  aria-pressed={selectedPlaylistId === 'top'}
+                  onClick={() => setSelectedPlaylistId(selectedPlaylistId === 'top' ? null : 'top')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer shrink-0 ${
+                    selectedPlaylistId === 'top'
+                      ? 'bg-emerald-500 text-zinc-950 shadow-sm'
+                      : 'bg-zinc-900/90 text-emerald-300 border border-emerald-500/30 hover:text-white'
+                  }`}
+                >
+                  <Flame className="w-3.5 h-3.5 shrink-0" />
+                  <span>Top</span>
+                  <span className="opacity-80">({topPlayedTracks.length})</span>
+                </button>
+              )}
+
+              {forgottenGems.length > 0 && (
+                <button
+                  type="button"
+                  aria-label="Forgotten Gems"
+                  aria-pressed={selectedPlaylistId === 'gems'}
+                  onClick={() => setSelectedPlaylistId(selectedPlaylistId === 'gems' ? null : 'gems')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer shrink-0 ${
+                    selectedPlaylistId === 'gems'
+                      ? 'bg-purple-500 text-white shadow-sm'
+                      : 'bg-zinc-900/90 text-purple-300 border border-purple-500/30 hover:text-white'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>Gems</span>
+                  <span className="opacity-80">({forgottenGems.length})</span>
                 </button>
               )}
 
@@ -2745,6 +2951,8 @@ export function App() {
                   );
                 })}
               </div>
+            )}
+            </>
             )}
           </div>
         )}
@@ -3463,6 +3671,23 @@ export function App() {
                     >
                       {playbackRate}×
                     </button>
+
+                    {desktopEqSupported && (
+                      <button
+                        type="button"
+                        aria-label="Desktop Equalizer"
+                        onClick={() => setEqOpen(true)}
+                        className={`hidden sm:inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                          eqConfig.preset !== 'flat'
+                            ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                            : 'bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-white'
+                        }`}
+                        title="Desktop 5-band Equalizer"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        <span>EQ</span>
+                      </button>
+                    )}
                   </div>
 
                   {/* Desktop Volume Slider */}
@@ -3540,6 +3765,79 @@ export function App() {
           }}
           onClose={() => setUpNextOpen(false)}
         />
+      )}
+
+      {/* Opt-In Desktop 5-Band Equalizer Modal */}
+      {eqOpen && desktopEqSupported && (
+        <div
+          onClick={() => setEqOpen(false)}
+          className="fixed inset-0 z-[65] bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4"
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-label="Desktop Equalizer"
+            onClick={(e) => e.stopPropagation()}
+            className="animate-sheet-up sm:animate-modal-pop w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl bg-zinc-900 border-t sm:border border-zinc-800 p-5 pb-[calc(1.5rem+env(safe-area-inset-bottom))] sm:pb-5 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal className="w-4 h-4 text-emerald-400" />
+                <h3 className="text-base font-bold text-white">Desktop Equalizer</h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close Equalizer"
+                onClick={() => setEqOpen(false)}
+                className="p-1.5 rounded-xl text-zinc-400 hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {(Object.keys(EQ_PRESETS) as Array<Exclude<EqPresetId, 'custom'>>).map((key) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setEqConfig({ preset: key, gains: [...EQ_PRESETS[key].gains] as EqConfig['gains'] })}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                    eqConfig.preset === key
+                      ? 'bg-emerald-500 text-zinc-950 border-emerald-400'
+                      : 'bg-zinc-950 border-zinc-800 text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  {EQ_PRESETS[key].label}
+                </button>
+              ))}
+            </div>
+
+            <div className="space-y-2.5 pt-1">
+              {EQ_BANDS.map((band, idx) => (
+                <div key={band.freq} className="flex items-center gap-3 text-xs">
+                  <span className="w-12 text-zinc-400 font-mono tabular-nums">{band.label}</span>
+                  <input
+                    type="range"
+                    min={-12}
+                    max={12}
+                    step={1}
+                    value={eqConfig.gains[idx]}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      const nextGains = [...eqConfig.gains] as EqConfig['gains'];
+                      nextGains[idx] = val;
+                      setEqConfig({ preset: 'custom', gains: nextGains });
+                    }}
+                    className="flex-1 h-1.5 accent-emerald-400 bg-zinc-800 rounded-lg cursor-pointer"
+                  />
+                  <span className="w-10 text-right font-mono tabular-nums text-zinc-300">
+                    {eqConfig.gains[idx] > 0 ? `+${eqConfig.gains[idx]}` : eqConfig.gains[idx]}dB
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
       )}
 
       {/* Sleep Timer Picker Sheet */}

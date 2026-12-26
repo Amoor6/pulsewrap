@@ -19,6 +19,7 @@ import type { Artist, Track } from '../types';
 import { apiFetch } from '../serverConnection';
 import { SongRow } from './SongRow';
 import { CoverArt } from './CoverArt';
+import { sortAlbumTracks } from './AlbumsView';
 
 interface AlbumGroup {
   name: string;
@@ -144,11 +145,12 @@ export function ArtistsView({
 
     for (const group of byAlbum.values()) {
       if (group.length >= 2) {
+        const sortedGroup = sortAlbumTracks(group);
         albumList.push({
-          name: group[0].album || 'Album',
-          year: group.find((t) => t.release_year)?.release_year || null,
-          coverPath: group.find((t) => t.cover_path)?.cover_path || null,
-          tracks: group
+          name: sortedGroup[0].album || 'Album',
+          year: sortedGroup.find((t) => t.release_year)?.release_year || null,
+          coverPath: sortedGroup.find((t) => t.cover_path)?.cover_path || null,
+          tracks: sortedGroup
         });
       } else {
         singleList.push(...group);
@@ -336,6 +338,38 @@ export function ArtistsView({
                 {singles.length > 0 && ` • ${singles.length} ${singles.length === 1 ? 'single' : 'singles'}`}
                 {selectedArtist.play_count > 0 && ` • ${selectedArtist.play_count} plays`}
               </p>
+
+              {/* Artist Listening Insights Pill Row */}
+              {(() => {
+                const totalAllPlays = artists.reduce((sum, a) => sum + (a.play_count || 0), 0);
+                const sharePct =
+                  totalAllPlays > 0 && selectedArtist.play_count > 0
+                    ? Math.max(1, Math.round((selectedArtist.play_count / totalAllPlays) * 100))
+                    : 0;
+                const topTrack = [...artistTracks].sort(
+                  (a, b) => b.play_count - a.play_count || b.listened_minutes - a.listened_minutes
+                )[0];
+                if (!selectedArtist.play_count && !selectedArtist.listened_minutes) return null;
+                return (
+                  <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 text-[11px]">
+                    {selectedArtist.listened_minutes > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-zinc-950/80 border border-zinc-800 text-zinc-300 tabular-nums">
+                        {selectedArtist.listened_minutes} min listened
+                      </span>
+                    )}
+                    {sharePct > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold tabular-nums">
+                        {sharePct}% of your plays
+                      </span>
+                    )}
+                    {topTrack && topTrack.play_count > 0 && (
+                      <span className="px-2.5 py-1 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 truncate max-w-[240px]">
+                        #1: {topTrack.title} ({topTrack.play_count}x)
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
                 {allIds.length > 0 && (

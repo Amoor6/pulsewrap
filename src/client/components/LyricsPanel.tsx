@@ -56,6 +56,7 @@ export function LyricsPanel({
   // Manual edit state
   const [draftLyrics, setDraftLyrics] = useState('');
   const [saving, setSaving] = useState(false);
+  const [offsetMs, setOffsetMs] = useState(0);
 
   const saveVersion = useRef(0);
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
@@ -67,6 +68,7 @@ export function LyricsPanel({
     setLoading(true);
     setLyrics(null);
     setDraftLyrics('');
+    setOffsetMs(0);
     setMode('view');
     setResults([]);
     setSearchDone(false);
@@ -79,6 +81,7 @@ export function LyricsPanel({
     const show = (data: TrackLyricsPayload) => {
       if (cancelled || saveVersion.current !== version) return;
       setLyrics(data);
+      setOffsetMs(data.offsetMs || 0);
       setDraftLyrics(data.syncedLyrics || data.plainLyrics || '');
       setLoading(false);
     };
@@ -121,16 +124,37 @@ export function LyricsPanel({
 
   const activeLineIndex = useMemo(() => {
     if (!syncedLines.length) return -1;
+    const adjustedTime = currentTime + offsetMs / 1000;
     let idx = -1;
     for (let i = 0; i < syncedLines.length; i++) {
-      if (currentTime + 0.2 >= syncedLines[i].timeSec) {
+      if (adjustedTime + 0.2 >= syncedLines[i].timeSec) {
         idx = i;
       } else {
         break;
       }
     }
     return idx;
-  }, [syncedLines, currentTime]);
+  }, [syncedLines, currentTime, offsetMs]);
+
+  const handleAdjustOffset = async (deltaMs: number | 'reset') => {
+    const next = deltaMs === 'reset' ? 0 : Math.max(-30000, Math.min(30000, offsetMs + deltaMs));
+    setOffsetMs(next);
+    if (lyrics) {
+      const updated: TrackLyricsPayload = { ...lyrics, offsetMs: next };
+      setLyrics(updated);
+      void saveLyricsCache(updated).catch(() => {});
+    }
+    if (!navigator.onLine) return;
+    try {
+      await apiFetch(`/api/tracks/${track.id}/lyrics/offset`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offsetMs: next })
+      });
+    } catch {
+      // Offline cache still keeps the offset locally
+    }
+  };
 
   useEffect(() => {
     if (mode === 'view' && activeLineIndex >= 0 && activeLineRef.current) {
@@ -416,6 +440,39 @@ export function LyricsPanel({
             </div>
           ) : syncedLines.length > 0 ? (
             <div className="space-y-4 pb-16">
+              {/* Compact Lyrics Sync Offset Nudge Bar */}
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-zinc-900/80 border border-zinc-800/80 text-[11px]">
+                <span className="text-zinc-400">Sync offset</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="Delay lyrics by 0.5 seconds"
+                    onClick={() => void handleAdjustOffset(-500)}
+                    className="px-2 py-0.5 rounded-lg bg-zinc-800 text-zinc-200 hover:bg-zinc-700 font-semibold cursor-pointer"
+                  >
+                    -0.5s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleAdjustOffset('reset')}
+                    className={`px-2 py-0.5 rounded-lg font-mono font-semibold tabular-nums cursor-pointer ${
+                      offsetMs !== 0 ? 'bg-emerald-500/20 text-emerald-300' : 'text-zinc-400'
+                    }`}
+                    title="Tap to reset offset to 0.0s"
+                  >
+                    {offsetMs >= 0 ? '+' : ''}
+                    {(offsetMs / 1000).toFixed(1)}s
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Advance lyrics by 0.5 seconds"
+                    onClick={() => void handleAdjustOffset(500)}
+                    className="px-2 py-0.5 rounded-lg bg-zinc-800 text-zinc-200 hover:bg-zinc-700 font-semibold cursor-pointer"
+                  >
+                    +0.5s
+                  </button>
+                </div>
+              </div>
               {syncedLines.map((line, idx) => {
                 const isActive = idx === activeLineIndex;
                 const isPast = idx < activeLineIndex;
@@ -424,7 +481,7 @@ export function LyricsPanel({
                     key={`${line.timeSec}-${idx}`}
                     ref={isActive ? activeLineRef : null}
                     type="button"
-                    onClick={() => onSeek(line.timeSec)}
+                    onClick={() => onSeek(Math.max(0, line.timeSec - offsetMs / 1000))}
                     className={`block w-full text-left transition-all duration-300 cursor-pointer leading-snug ${
                       isActive
                         ? 'text-xl sm:text-2xl font-extrabold text-white scale-[1.01] origin-left'

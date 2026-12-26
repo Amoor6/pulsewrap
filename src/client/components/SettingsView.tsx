@@ -14,6 +14,7 @@ import {
   Laptop,
   ListMusic,
   Loader2,
+  Mic2,
   Plus,
   Send,
   ShieldCheck,
@@ -29,7 +30,9 @@ import {
   clearOfflineCovers,
   getDeviceProfile,
   getOfflineStorageBreakdown,
+  loadLyricsCache,
   removeTrackFromOffline,
+  saveLyricsCache,
   updateDeviceNickname,
   type OfflineStorageBreakdown
 } from '../offlineDb';
@@ -120,6 +123,7 @@ export function SettingsView({
   const [storage, setStorage] = useState<OfflineStorageBreakdown | null>(null);
   const [showCachedTracks, setShowCachedTracks] = useState(false);
   const [syncingCovers, setSyncingCovers] = useState(false);
+  const [lyricsBatchProgress, setLyricsBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [confirmClearAudio, setConfirmClearAudio] = useState(false);
   const [downloadingBackup, setDownloadingBackup] = useState<'sqlite' | 'json' | null>(null);
   const [restoringJson, setRestoringJson] = useState(false);
@@ -207,6 +211,56 @@ export function SettingsView({
       onNotify('error', 'Connect to home Wi-Fi to cache cover art.');
     } finally {
       setSyncingCovers(false);
+    }
+  };
+
+  const handleFetchAllLyrics = async () => {
+    if (!navigator.onLine) {
+      onNotify('error', 'Connect to Wi-Fi/Hotspot to fetch lyrics.');
+      return;
+    }
+    const playable = tracks.filter((t) => Boolean(t.playable));
+    if (!playable.length) return;
+    setLyricsBatchProgress({ done: 0, total: playable.length });
+    let found = 0;
+    try {
+      for (let i = 0; i < playable.length; i++) {
+        if (!navigator.onLine) break;
+        const t = playable[i];
+        try {
+          const cached = await loadLyricsCache(t.id);
+          if (!cached?.syncedLyrics && !cached?.plainLyrics) {
+            const res = await apiFetch(`/api/tracks/${t.id}/lyrics?auto=1`, {
+              signal: AbortSignal.timeout(5500)
+            });
+            if (res.ok) {
+              const data = (await res.json()) as {
+                trackId: number;
+                plainLyrics: string | null;
+                syncedLyrics: string | null;
+                source: string | null;
+                offsetMs?: number;
+              };
+              if (data.syncedLyrics || data.plainLyrics) {
+                await saveLyricsCache(data);
+                found++;
+              }
+            }
+          }
+        } catch {
+          // continue to next song
+        }
+        setLyricsBatchProgress({ done: i + 1, total: playable.length });
+      }
+      await loadStorage();
+      onNotify(
+        'success',
+        found > 0
+          ? `Cached lyrics for ${found} new ${found === 1 ? 'song' : 'songs'} offline!`
+          : 'Lyrics check complete — all available lyrics are cached.'
+      );
+    } finally {
+      setLyricsBatchProgress(null);
     }
   };
 
@@ -803,6 +857,24 @@ export function SettingsView({
               <Image className="w-3.5 h-3.5" />
             )}
             <span>{syncingCovers ? 'Caching Covers...' : 'Sync All Covers Now'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={Boolean(lyricsBatchProgress)}
+            onClick={() => void handleFetchAllLyrics()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 text-xs font-semibold hover:bg-emerald-500/25 disabled:opacity-50 transition cursor-pointer"
+          >
+            {lyricsBatchProgress ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Mic2 className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {lyricsBatchProgress
+                ? `Lyrics ${lyricsBatchProgress.done}/${lyricsBatchProgress.total}`
+                : 'Fetch & Cache All Lyrics'}
+            </span>
           </button>
 
           {(storage?.coverCount ?? 0) > 0 && (

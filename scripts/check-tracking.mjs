@@ -417,6 +417,24 @@ try {
   });
   assert.equal((await api('/api/now-playing/live')).items.length, 0);
   console.log('Passed Wave 2 track cover, M3U export/import, JSON Vault restore, and live Linux handoff.');
+
+  // Wave 3 APIs & PC scroll guard: lyrics offset, 24h clock & weekday stats, ArrowDown not hijacked
+  const offsetRes = await api(`/api/tracks/${bravo}/lyrics/offset`, { offsetMs: 1500 }, 'PATCH');
+  assert.equal(offsetRes.offsetMs, 1500);
+  const lyricsWithOffset = await api(`/api/tracks/${bravo}/lyrics`);
+  assert.equal(lyricsWithOffset.offsetMs, 1500);
+
+  const fullStats = await api('/api/stats?range=all');
+  assert.equal(fullStats.hourlyClock.length, 24);
+  assert.equal(fullStats.weekdayActivity.length, 7);
+
+  const arrowDownPrevented = await evaluate(`(() => {
+    const ev = new KeyboardEvent('keydown', { key: 'ArrowDown', cancelable: true, bubbles: true });
+    window.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  assert.equal(arrowDownPrevented, false, 'Plain ArrowDown must not be hijacked on PC');
+  console.log('Passed Wave 3 lyrics sync offset, 24h/weekday Monitor stats, and PC ArrowDown scrolling.');
 } finally {
   db?.close();
   for (const socket of sockets) socket.close();

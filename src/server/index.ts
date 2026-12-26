@@ -25,7 +25,13 @@ import {
   matchOrCreateMprisTrack,
   normalizeKey
 } from './metadata.js';
-import { autoFetchTrackLyrics, getStoredLyrics, saveTrackLyrics, searchLrclib } from './lyrics.js';
+import {
+  autoFetchTrackLyrics,
+  getStoredLyrics,
+  saveLyricsOffset,
+  saveTrackLyrics,
+  searchLrclib
+} from './lyrics.js';
 import {
   getWatchedDirectories,
   isAudioFile,
@@ -185,6 +191,8 @@ app.on(['GET', 'POST'], '/api/library', async (c) => {
         t.album,
         t.genre,
         t.release_year,
+        t.track_number,
+        t.disc_number,
         t.duration_sec,
         t.file_size,
         t.cover_path,
@@ -483,6 +491,18 @@ app.put('/api/tracks/:id/lyrics', async (c) => {
     body.source || 'manual'
   );
   return c.json({ ok: true });
+});
+
+app.patch('/api/tracks/:id/lyrics/offset', async (c) => {
+  const trackId = Number(c.req.param('id'));
+  const existing = db.prepare('SELECT id FROM tracks WHERE id = ?').get(trackId);
+  if (!existing) return c.json({ ok: false, error: 'Track not found' }, 404);
+  const body = (await c.req.json()) as { offsetMs?: number };
+  if (typeof body.offsetMs !== 'number' || !Number.isFinite(body.offsetMs)) {
+    return c.json({ ok: false, error: 'offsetMs number required' }, 400);
+  }
+  const offsetMs = saveLyricsOffset(trackId, body.offsetMs);
+  return c.json({ ok: true, offsetMs });
 });
 
 // Artists: Create, Rename, Auto-Fetch Cover, and Upload Custom Cover

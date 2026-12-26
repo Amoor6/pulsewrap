@@ -6,6 +6,8 @@ export interface Track {
   album: string | null;
   genre: string | null;
   release_year: number | null;
+  track_number?: number | null;
+  disc_number?: number | null;
   duration_sec: number;
   file_size: number;
   cover_path: string | null;
@@ -87,6 +89,8 @@ export interface DashboardStats {
     longestStreakDays: number;
   };
   dailyActivity: Array<{ day: string; minutes: number; plays: number }>;
+  hourlyClock?: Array<{ hour: number; minutes: number }>;
+  weekdayActivity?: Array<{ weekday: number; label: string; minutes: number; plays: number }>;
   topArtists: Array<{
     id: number;
     name: string;
@@ -171,6 +175,7 @@ export interface TrackLyricsPayload {
   plainLyrics: string | null;
   syncedLyrics: string | null;
   source: string | null;
+  offsetMs?: number;
 }
 
 export interface DuplicateTrackItem {
