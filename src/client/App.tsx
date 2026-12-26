@@ -6,9 +6,12 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  CheckSquare,
   ChevronDown,
+  Clock,
   CloudDownload,
   Copy,
+  Download,
   Edit3,
   FolderSync,
   HardDriveDownload,
@@ -33,6 +36,7 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  Square,
   Trash2,
   Upload,
   UserPlus,
@@ -116,6 +120,8 @@ const ALLOWED_UPLOAD_EXT = /\.(mp3|flac|m4a|aac|ogg|opus|wav|webm)$/i;
 const PLAYBACK_STATE_KEY = 'pulsewrap_playback_state';
 const AUTO_OFFLINE_KEY = 'pulsewrap_auto_offline_targets';
 
+const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2] as const;
+
 interface PersistedPlaybackState {
   trackId: number;
   currentTime: number;
@@ -125,6 +131,7 @@ interface PersistedPlaybackState {
   repeatMode: 'off' | 'all' | 'one';
   volume: number;
   muted: boolean;
+  playbackRate?: number;
 }
 
 function loadPersistedPlayback(): PersistedPlaybackState | null {
@@ -143,7 +150,10 @@ function loadPersistedPlayback(): PersistedPlaybackState | null {
       volume: typeof parsed.volume === 'number' && Number.isFinite(parsed.volume)
         ? Math.min(1, Math.max(0, parsed.volume))
         : 1,
-      muted: Boolean(parsed.muted)
+      muted: Boolean(parsed.muted),
+      playbackRate: typeof parsed.playbackRate === 'number' && PLAYBACK_RATES.includes(parsed.playbackRate as (typeof PLAYBACK_RATES)[number])
+        ? parsed.playbackRate
+        : 1
     };
   } catch {
     return null;
@@ -214,7 +224,12 @@ export function App() {
   const [connectionLabel, setConnectionLabel] = useState<string>(() => getActiveConnectionLabel());
   const [search, setSearch] = useState('');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
-  const [selectedPlaylistId, setSelectedPlaylistId] = useState<number | 'liked' | null>(null);
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<number | 'liked' | 'recent' | null>(null);
+  const [genreFilter, setGenreFilter] = useState<string>('all');
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedTrackIds, setSelectedTrackIds] = useState<Set<number>>(new Set());
+  const [batchPlaylistPickerOpen, setBatchPlaylistPickerOpen] = useState(false);
+  const [batchConfirmDelete, setBatchConfirmDelete] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [pendingLikes, setPendingLikes] = useState<Map<number, boolean>>(new Map());
   const [autoOfflineTargets, setAutoOfflineTargets] = useState<Set<string>>(() => loadAutoOfflineTargets());
@@ -278,8 +293,11 @@ export function App() {
   );
   const [volume, setVolume] = useState<number>(() => loadPersistedPlayback()?.volume ?? 1);
   const [muted, setMuted] = useState<boolean>(() => loadPersistedPlayback()?.muted ?? false);
+  const [playbackRate, setPlaybackRate] = useState<number>(() => loadPersistedPlayback()?.playbackRate ?? 1);
   const [nowPlayingExpanded, setNowPlayingExpanded] = useState(false);
   const [nowPlayingTab, setNowPlayingTab] = useState<'player' | 'lyrics'>('player');
+  const npSheetSwipeRef = useRef<{ x: number; y: number } | null>(null);
+  const npArtSwipeRef = useRef<{ x: number; y: number } | null>(null);
   const restoredPlaybackRef = useRef(false);
   const pendingRestoreTimeRef = useRef<number | null>(null);
   const lastPersistMsRef = useRef(0);
@@ -727,6 +745,7 @@ export function App() {
 
       setCurrentTrackId(trackId);
       setCurrentTime(0);
+      audio.playbackRate = playbackRate;
       startNewTelemetrySession(trackId);
 
       try {
@@ -735,7 +754,7 @@ export function App() {
         if (request === playRequest.current) setIsPlaying(false);
       }
     },
-    [catalog.tracks, finalizeCurrentSession, loadLibrary, notify, offlineIds, queueIds, startNewTelemetrySession, trackMap]
+    [catalog.tracks, finalizeCurrentSession, loadLibrary, notify, offlineIds, playbackRate, queueIds, startNewTelemetrySession, trackMap]
   );
 
   const resumePlayback = useCallback(() => {
@@ -823,7 +842,8 @@ export function App() {
         shuffle,
         repeatMode,
         volume,
-        muted
+        muted,
+        playbackRate
       };
       try {
         localStorage.setItem(PLAYBACK_STATE_KEY, JSON.stringify(payload));
@@ -831,7 +851,7 @@ export function App() {
         // ignore quota errors
       }
     },
-    [currentTime, currentTrackId, muted, queueIds, repeatMode, shuffle, upNext, volume]
+    [currentTime, currentTrackId, muted, playbackRate, queueIds, repeatMode, shuffle, upNext, volume]
   );
 
   // Sync audio element volume (safe no-op on iOS where hardware buttons control volume)
@@ -841,10 +861,17 @@ export function App() {
     audio.volume = muted ? 0 : volume;
   }, [volume, muted]);
 
+  // Sync playback rate
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.playbackRate = playbackRate;
+  }, [playbackRate]);
+
   // Persist playback preferences & position on state change and pagehide
   useEffect(() => {
     persistPlaybackState(true);
-  }, [currentTrackId, muted, queueIds, repeatMode, shuffle, upNext, volume]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [currentTrackId, muted, playbackRate, queueIds, repeatMode, shuffle, upNext, volume]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onUnload = () => persistPlaybackState(true);
@@ -1222,6 +1249,23 @@ export function App() {
     [availableTracks]
   );
 
+  const recentTracks = useMemo(
+    () =>
+      availableTracks
+        .filter((t) => Boolean(t.last_played_at))
+        .sort((a, b) => (b.last_played_at || '').localeCompare(a.last_played_at || '')),
+    [availableTracks]
+  );
+
+  const availableGenres = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of availableTracks) {
+      const g = t.genre?.trim();
+      if (g) set.add(g);
+    }
+    return Array.from(set).sort((a, b) => nameOrder.compare(a, b));
+  }, [availableTracks]);
+
   const upcomingQueue = useMemo(() => {
     const activeQueue = queueIds.filter(canPlayTrack);
     if (!activeQueue.length) return [];
@@ -1239,6 +1283,10 @@ export function App() {
       list = list
         .filter((t) => Boolean(t.is_liked))
         .sort((a, b) => (b.liked_at || '').localeCompare(a.liked_at || '') || b.id - a.id);
+    } else if (selectedPlaylistId === 'recent') {
+      list = list
+        .filter((t) => Boolean(t.last_played_at))
+        .sort((a, b) => (b.last_played_at || '').localeCompare(a.last_played_at || ''));
     } else if (typeof selectedPlaylistId === 'number') {
       const pl = catalog.playlists.find((p) => p.id === selectedPlaylistId);
       if (pl) {
@@ -1247,6 +1295,9 @@ export function App() {
           .filter((t) => orderMap.has(t.id))
           .sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
       }
+    }
+    if (genreFilter !== 'all') {
+      list = list.filter((t) => (t.genre?.trim() || '') === genreFilter);
     }
     if (sourceFilter === 'offline') {
       list = list.filter((t) => offlineIds.has(t.id));
@@ -1267,7 +1318,7 @@ export function App() {
     }
     if (trackSort === 'manual') return list;
     return [...list].sort((a, b) => trackComparators[trackSort](a, b) || nameOrder.compare(a.title, b.title));
-  }, [availableTracks, catalog.playlists, offlineIds, search, selectedPlaylistId, sourceFilter, trackSort]);
+  }, [availableTracks, catalog.playlists, genreFilter, offlineIds, search, selectedPlaylistId, sourceFilter, trackSort]);
 
   const handleToggleOfflineTrack = async (track: Track, e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -1619,6 +1670,115 @@ export function App() {
     }
   };
 
+  const handleExportPlaylistM3u = async (playlistId: number, name: string) => {
+    try {
+      const res = await apiFetch(`/api/playlists/${playlistId}/m3u`);
+      if (!res.ok) throw new Error('Export failed');
+      const blob = await res.blob();
+      const safeName = name.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'playlist';
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${safeName}.m3u8`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notify('success', `Exported "${name}.m3u8"`);
+    } catch {
+      notify('error', 'Connect to Wi-Fi/Hotspot to export playlists.');
+    }
+  };
+
+  const handleTrackDeleted = (trackId: number, deletedFile: boolean) => {
+    if (currentTrackId === trackId) {
+      audioRef.current?.pause();
+      setCurrentTrackId(null);
+      setIsPlaying(false);
+    }
+    setUpNext((ids) => ids.filter((id) => id !== trackId));
+    setQueueIds((ids) => ids.filter((id) => id !== trackId));
+    void refreshOfflineState();
+    void loadLibrary();
+    notify('info', deletedFile ? 'Deleted song & audio file from disk' : 'Removed song from library');
+  };
+
+  const toggleSelectTrack = (trackId: number) => {
+    setSelectedTrackIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(trackId)) next.delete(trackId);
+      else next.add(trackId);
+      return next;
+    });
+  };
+
+  const exitSelectMode = () => {
+    setSelectMode(false);
+    setSelectedTrackIds(new Set());
+    setBatchPlaylistPickerOpen(false);
+    setBatchConfirmDelete(false);
+  };
+
+  const handleBatchAddToPlaylist = async (playlistId: number, playlistName: string) => {
+    const ids = Array.from(selectedTrackIds);
+    if (!ids.length) return;
+    try {
+      const res = await apiFetch(`/api/playlists/${playlistId}/tracks`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trackIds: ids })
+      });
+      if (!res.ok) throw new Error('Failed');
+      await loadLibrary();
+      notify('success', `Added ${ids.length} songs to ${playlistName}`);
+      exitSelectMode();
+    } catch {
+      notify('error', 'Connect to Wi-Fi/Hotspot to update playlists.');
+    }
+  };
+
+  const handleBatchLike = async () => {
+    const targets = visibleTracks.filter((t) => selectedTrackIds.has(t.id) && !t.is_liked);
+    for (const t of targets) {
+      await toggleLikeTrack(t);
+    }
+    exitSelectMode();
+  };
+
+  const handleBatchDelete = async () => {
+    const ids = Array.from(selectedTrackIds);
+    if (!ids.length) return;
+    let deleted = 0;
+    for (const tid of ids) {
+      try {
+        const res = await apiFetch(`/api/tracks/${tid}`, { method: 'DELETE' });
+        if (res.ok) {
+          await removeTrackFromOffline(tid).catch(() => {});
+          deleted++;
+        }
+      } catch {
+        // continue
+      }
+    }
+    if (currentTrackId && selectedTrackIds.has(currentTrackId)) {
+      audioRef.current?.pause();
+      setCurrentTrackId(null);
+      setIsPlaying(false);
+    }
+    exitSelectMode();
+    await refreshOfflineState();
+    await loadLibrary();
+    notify('info', `Removed ${deleted} ${deleted === 1 ? 'song' : 'songs'} from library`);
+  };
+
+  const handleContinueFromLinux = (trackId: number, positionSec: number) => {
+    pendingRestoreTimeRef.current = positionSec > 2 ? positionSec : null;
+    void playTrack(trackId);
+    setTab('library');
+    setNowPlayingExpanded(true);
+    notify('success', 'Continuing playback on this device');
+  };
+
   const progressPercent = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
   return (
@@ -1947,6 +2107,24 @@ export function App() {
                 <span className="opacity-80">({likedTracks.length})</span>
               </button>
 
+              {recentTracks.length > 0 && (
+                <button
+                  type="button"
+                  aria-label="Recently Played"
+                  aria-pressed={selectedPlaylistId === 'recent'}
+                  onClick={() => setSelectedPlaylistId(selectedPlaylistId === 'recent' ? null : 'recent')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer shrink-0 ${
+                    selectedPlaylistId === 'recent'
+                      ? 'bg-amber-500 text-zinc-950 shadow-sm'
+                      : 'bg-zinc-900/90 text-amber-300 border border-amber-500/30 hover:text-white'
+                  }`}
+                >
+                  <Clock className="w-3.5 h-3.5 shrink-0" />
+                  <span>Recent</span>
+                  <span className="opacity-80">({recentTracks.length})</span>
+                </button>
+              )}
+
               {sortedPlaylists.map((pl) => (
                 <button
                   key={pl.id}
@@ -2011,6 +2189,19 @@ export function App() {
                   <option key={key} value={key}>{key === 'manual' && selectedPlaylist ? 'Playlist order' : label}</option>
                 ))}
               </select>
+              {availableGenres.length > 0 && (
+                <select
+                  aria-label="Filter by genre"
+                  value={genreFilter}
+                  onChange={(e) => setGenreFilter(e.target.value)}
+                  className="max-w-full rounded-xl bg-zinc-900 border border-zinc-800 px-2.5 py-1.5 text-[16px] sm:text-sm text-zinc-200"
+                >
+                  <option value="all">All genres</option>
+                  {availableGenres.map((g) => (
+                    <option key={g} value={g}>{g}</option>
+                  ))}
+                </select>
+              )}
               {catalog.playlists.length > 1 && (
                 <select
                   aria-label="Sort playlists"
@@ -2034,6 +2225,18 @@ export function App() {
                 className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-xs font-medium text-zinc-300 hover:text-white cursor-pointer"
               >
                 <ListMusic className="w-4 h-4" /> Up Next{upNext.length > 0 ? ` (${upNext.length})` : ''}
+              </button>
+              <button
+                type="button"
+                aria-pressed={selectMode}
+                onClick={() => (selectMode ? exitSelectMode() : setSelectMode(true))}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl border text-xs font-medium transition cursor-pointer ${
+                  selectMode
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                    : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:text-white'
+                }`}
+              >
+                <CheckSquare className="w-4 h-4" /> {selectMode ? 'Done' : 'Select'}
               </button>
               <button
                 type="button"
@@ -2295,6 +2498,14 @@ export function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => void handleExportPlaylistM3u(selectedPlaylist.id, selectedPlaylist.name)}
+                    className="p-1.5 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-emerald-300 cursor-pointer"
+                    title="Export playlist as M3U8"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setRenamingPlaylistId(selectedPlaylist.id);
                       setRenamePlaylistDraft(selectedPlaylist.name);
@@ -2332,6 +2543,7 @@ export function App() {
                   const active = currentTrackId === track.id;
                   const cached = offlineIds.has(track.id);
                   const downloading = downloadingIds.has(track.id);
+                  const checked = selectedTrackIds.has(track.id);
 
                   return (
                     <SongRow
@@ -2339,21 +2551,37 @@ export function App() {
                       onQueue={() => enqueueNext(track)}
                       onPlaylist={() => openTrackMenu(track, true)}
                       onMenu={() => openTrackMenu(track)}
-                      onPlay={() =>
-                        (track.playable || cached) &&
-                        void playTrack(
-                          track.id,
-                          visibleTracks
-                            .filter((t) => t.playable || offlineIds.has(t.id))
-                            .map((t) => t.id)
-                        )
-                      }
+                      onPlay={() => {
+                        if (selectMode) {
+                          toggleSelectTrack(track.id);
+                          return;
+                        }
+                        if (track.playable || cached) {
+                          void playTrack(
+                            track.id,
+                            visibleTracks
+                              .filter((t) => t.playable || offlineIds.has(t.id))
+                              .map((t) => t.id)
+                          );
+                        }
+                      }}
                       className={`group flex items-center gap-3 p-2.5 rounded-2xl border transition-all duration-150 min-w-0 ${
-                        active
-                          ? 'bg-emerald-500/10 border-emerald-500/35'
-                          : 'bg-zinc-900/45 border-zinc-900/90 hover:bg-zinc-900/90 hover:border-zinc-800'
+                        selectMode && checked
+                          ? 'bg-indigo-500/15 border-indigo-500/45'
+                          : active
+                            ? 'bg-emerald-500/10 border-emerald-500/35'
+                            : 'bg-zinc-900/45 border-zinc-900/90 hover:bg-zinc-900/90 hover:border-zinc-800'
                       } ${!isOnline && !cached ? 'opacity-50' : ''} active:scale-[0.99] cursor-pointer`}
                     >
+                      {selectMode && (
+                        <div className="shrink-0 text-indigo-400">
+                          {checked ? (
+                            <CheckSquare className="w-5 h-5" />
+                          ) : (
+                            <Square className="w-5 h-5 text-zinc-600" />
+                          )}
+                        </div>
+                      )}
                       <div className="relative shrink-0">
                         <CoverArt
                           coverPath={track.cover_path}
@@ -2542,6 +2770,7 @@ export function App() {
         {tab === 'dashboard' && (
           <DashboardView
             onPlayTrackId={(id) => void playTrack(id)}
+            onContinueFromLinux={handleContinueFromLinux}
             onOpenWrapped={(periodKey) => {
               setWrappedInitialPeriod(periodKey);
               setWrappedOpen(true);
@@ -2576,6 +2805,94 @@ export function App() {
           />
         )}
       </main>
+
+      {/* Floating Multi-Select Batch Action Bar */}
+      {selectMode && tab === 'library' && (
+        <div className="fixed inset-x-0 bottom-[calc(8.2rem+env(safe-area-inset-bottom))] md:bottom-20 z-45 px-3 pointer-events-none">
+          <div className="pointer-events-auto max-w-2xl mx-auto rounded-2xl bg-zinc-900/95 backdrop-blur-2xl border border-indigo-500/40 shadow-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-white">
+              <span>{selectedTrackIds.size} selected</span>
+              <button
+                type="button"
+                onClick={() =>
+                  setSelectedTrackIds(
+                    selectedTrackIds.size === visibleTracks.length
+                      ? new Set()
+                      : new Set(visibleTracks.map((t) => t.id))
+                  )
+                }
+                className="text-indigo-300 hover:text-white cursor-pointer"
+              >
+                {selectedTrackIds.size === visibleTracks.length ? 'Clear' : 'Select All'}
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={selectedTrackIds.size === 0}
+                onClick={() => {
+                  const chosen = visibleTracks.filter((t) => selectedTrackIds.has(t.id));
+                  void handleDownloadVisibleOffline(chosen);
+                  exitSelectMode();
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+              >
+                <CloudDownload className="w-3.5 h-3.5" /> Offline
+              </button>
+              <button
+                type="button"
+                disabled={selectedTrackIds.size === 0}
+                onClick={() => void handleBatchLike()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-rose-500/20 border border-rose-400/40 text-rose-200 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+              >
+                <Heart className="w-3.5 h-3.5" /> Like
+              </button>
+              {catalog.playlists.length > 0 && (
+                <button
+                  type="button"
+                  disabled={selectedTrackIds.size === 0}
+                  onClick={() => setBatchPlaylistPickerOpen((o) => !o)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  <ListPlus className="w-3.5 h-3.5" /> Playlist
+                </button>
+              )}
+              {batchConfirmDelete ? (
+                <button
+                  type="button"
+                  onClick={() => void handleBatchDelete()}
+                  className="px-2.5 py-1.5 rounded-xl bg-rose-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  Confirm Delete
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={selectedTrackIds.size === 0}
+                  onClick={() => setBatchConfirmDelete(true)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-zinc-800 text-rose-300 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            {batchPlaylistPickerOpen && catalog.playlists.length > 0 && (
+              <div className="w-full pt-2 border-t border-zinc-800 flex flex-wrap gap-1.5">
+                {sortedPlaylists.map((pl) => (
+                  <button
+                    key={pl.id}
+                    type="button"
+                    onClick={() => void handleBatchAddToPlaylist(pl.id, pl.name)}
+                    className="px-2.5 py-1 rounded-xl bg-zinc-800 hover:bg-indigo-500 text-xs text-zinc-200 hover:text-white transition cursor-pointer"
+                  >
+                    + {pl.name}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Floating Glass Mini-Player Pill (Tappable to Open Full-Screen Now Playing!) */}
       {currentTrack && (
@@ -2741,11 +3058,35 @@ export function App() {
         </div>
       </nav>
 
-      {/* Expandable Full-Screen Now Playing Sheet (Apple Music Style + Lyrics Tab!) */}
+      {/* Expandable Full-Screen Now Playing Sheet (Apple Music Style + Ambient Glow + Gestures + Lyrics Tab!) */}
       {nowPlayingExpanded && currentTrack && (
-        <div className="fixed inset-0 z-[55] bg-zinc-950/98 backdrop-blur-3xl flex flex-col justify-between px-6 pt-[calc(1rem+env(safe-area-inset-top))] pb-[calc(1.5rem+env(safe-area-inset-bottom))] animate-sheet-up">
-          {/* Top Dismiss Bar + Player/Lyrics Switcher */}
-          <div className="max-w-md w-full mx-auto flex items-center justify-between gap-2 shrink-0">
+        <div className="fixed inset-0 z-[55] bg-zinc-950/98 backdrop-blur-3xl overflow-hidden flex flex-col justify-between px-6 pt-[calc(1rem+env(safe-area-inset-top))] pb-[calc(1.5rem+env(safe-area-inset-bottom))] animate-sheet-up">
+          {/* Dynamic Ambient Cover Art Glow */}
+          {currentTrack.cover_path && (
+            <div aria-hidden="true" className="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
+              <CoverArt
+                coverPath={currentTrack.cover_path}
+                title=""
+                className="w-full h-full opacity-25 blur-3xl scale-125"
+              />
+              <div className="absolute inset-0 bg-gradient-to-b from-zinc-950/70 via-zinc-950/80 to-zinc-950/95" />
+            </div>
+          )}
+
+          {/* Top Dismiss Bar (Swipe Down to Close!) + Player/Lyrics Switcher */}
+          <div
+            onPointerDown={(e) => {
+              npSheetSwipeRef.current = { x: e.clientX, y: e.clientY };
+            }}
+            onPointerUp={(e) => {
+              const start = npSheetSwipeRef.current;
+              npSheetSwipeRef.current = null;
+              if (start && e.clientY - start.y > 65 && Math.abs(e.clientX - start.x) < 80) {
+                setNowPlayingExpanded(false);
+              }
+            }}
+            className="max-w-md w-full mx-auto flex items-center justify-between gap-2 shrink-0 touch-none"
+          >
             <button
               aria-label="Close Now Playing"
               onClick={() => setNowPlayingExpanded(false)}
@@ -2869,10 +3210,26 @@ export function App() {
             </>
           ) : (
             <>
-              {/* Large Album Art with Play/Pause Spring Breathing Scale */}
+              {/* Large Album Art with Play/Pause Spring Breathing Scale & Swipe Left/Right to Skip */}
               <div className="max-w-md w-full mx-auto flex flex-col items-center my-auto py-4">
                 <div
-                  className={`transition-transform duration-500 ease-out ${
+                  onPointerDown={(e) => {
+                    npArtSwipeRef.current = { x: e.clientX, y: e.clientY };
+                  }}
+                  onPointerUp={(e) => {
+                    const start = npArtSwipeRef.current;
+                    npArtSwipeRef.current = null;
+                    if (!start) return;
+                    const dx = e.clientX - start.x;
+                    const dy = e.clientY - start.y;
+                    if (dy > 85 && Math.abs(dx) < 60) {
+                      setNowPlayingExpanded(false);
+                    } else if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                      if (dx < 0) playNext(false);
+                      else playPrev();
+                    }
+                  }}
+                  className={`touch-pan-y select-none transition-transform duration-500 ease-out ${
                     isPlaying ? 'scale-100 shadow-2xl shadow-emerald-500/15' : 'scale-92 opacity-85'
                   }`}
                 >
@@ -3066,26 +3423,47 @@ export function App() {
                   </button>
                 </div>
 
-                {/* Secondary Controls: Sleep Timer status, Queue Button & Desktop Volume */}
-                <div className="w-full mt-5 flex items-center justify-between gap-3 px-2">
-                  <button
-                    type="button"
-                    onClick={() => setSleepTimerOpen(true)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                      sleepTimerMode !== 'off'
-                        ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200'
-                        : 'bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-white'
-                    }`}
-                  >
-                    <Moon className="w-3.5 h-3.5" />
-                    <span className="tabular-nums">
-                      {sleepTimerMode === 'countdown'
-                        ? formatCountdown(sleepTimerRemainingSec)
-                        : sleepTimerMode === 'end_of_track'
-                          ? 'End of song'
-                          : 'Sleep'}
-                    </span>
-                  </button>
+                {/* Secondary Controls: Sleep Timer, Playback Speed, Desktop Volume & Queue Button */}
+                <div className="w-full mt-5 flex items-center justify-between gap-2 px-2">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSleepTimerOpen(true)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                        sleepTimerMode !== 'off'
+                          ? 'bg-indigo-500/20 border-indigo-400/40 text-indigo-200'
+                          : 'bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-white'
+                      }`}
+                    >
+                      <Moon className="w-3.5 h-3.5" />
+                      <span className="tabular-nums">
+                        {sleepTimerMode === 'countdown'
+                          ? formatCountdown(sleepTimerRemainingSec)
+                          : sleepTimerMode === 'end_of_track'
+                            ? 'End of song'
+                            : 'Sleep'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      aria-label="Playback speed"
+                      onClick={() => {
+                        const idx = PLAYBACK_RATES.indexOf(playbackRate as (typeof PLAYBACK_RATES)[number]);
+                        const nextRate = PLAYBACK_RATES[(idx + 1) % PLAYBACK_RATES.length];
+                        setPlaybackRate(nextRate);
+                        notify('info', `Playback speed: ${nextRate}×`);
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl text-xs font-semibold border tabular-nums transition cursor-pointer ${
+                        playbackRate !== 1
+                          ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                          : 'bg-zinc-900/90 border-zinc-800 text-zinc-400 hover:text-white'
+                      }`}
+                      title="Change playback speed"
+                    >
+                      {playbackRate}×
+                    </button>
+                  </div>
 
                   {/* Desktop Volume Slider */}
                   <div className="hidden sm:flex items-center gap-2 flex-1 max-w-[160px]">
@@ -3579,6 +3957,7 @@ export function App() {
             notify('success', msg);
             void loadLibrary();
           }}
+          onDeleted={handleTrackDeleted}
         />
       )}
 

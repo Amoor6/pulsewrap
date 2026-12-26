@@ -141,6 +141,28 @@ async function flushSessionToServer(s: ActiveSession): Promise<void> {
   }
 }
 
+async function sendNowPlayingHeartbeat(
+  playerPretty: string,
+  status: 'Playing' | 'Paused' | 'Stopped',
+  info?: { artist: string; title: string; durationSec: number; positionSec: number; fileUrl: string }
+): Promise<void> {
+  try {
+    await fetch(`${SERVER_URL}/api/mpris/now-playing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        device: { id: DEVICE_ID, nickname: DEVICE_NAME },
+        playerApp: playerPretty,
+        status,
+        ...(info || {})
+      }),
+      signal: AbortSignal.timeout(2000)
+    });
+  } catch {
+    // non-fatal live indicator heartbeat
+  }
+}
+
 async function pollPlayers(): Promise<void> {
   const listOut = await runPlayerctl(['-l']);
   const activePlayers = listOut ? listOut.split('\n').map((s) => s.trim()).filter(Boolean) : [];
@@ -157,6 +179,7 @@ async function pollPlayers(): Promise<void> {
         if (prev.unsyncedDeltaSec >= 2) {
           await flushSessionToServer(prev);
         }
+        void sendNowPlayingHeartbeat(prev.playerPretty, 'Paused');
       }
       continue;
     }
@@ -232,6 +255,15 @@ async function pollPlayers(): Promise<void> {
     current.lastTickMs = nowMs;
     current.lastPositionSec = posSec;
 
+    // Send lightweight live Now Playing heartbeat for cross-device Monitor & Handoff
+    void sendNowPlayingHeartbeat(current.playerPretty, 'Playing', {
+      artist: current.artist,
+      title: current.title,
+      durationSec: current.durationSec,
+      positionSec: posSec,
+      fileUrl: current.fileUrl
+    });
+
     // Live sync every ~10 seconds so the Live Dashboard updates in real-time
     if (current.unsyncedDeltaSec >= 10) {
       await flushSessionToServer(current);
@@ -242,6 +274,7 @@ async function pollPlayers(): Promise<void> {
   for (const [player, sess] of sessions.entries()) {
     if (!seenPlayers.has(player)) {
       await flushSessionToServer(sess);
+      void sendNowPlayingHeartbeat(sess.playerPretty, 'Stopped');
       sessions.delete(player);
     }
   }

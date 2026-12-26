@@ -14,7 +14,7 @@ import {
   TrendingUp,
   WifiOff
 } from 'lucide-react';
-import type { DashboardStats, StatsRange, WrappedPeriodsResponse } from '../types';
+import type { DashboardStats, LiveNowPlayingItem, StatsRange, WrappedPeriodsResponse } from '../types';
 import { apiFetch } from '../serverConnection';
 import { CoverArt } from './CoverArt';
 
@@ -28,12 +28,14 @@ const RANGES: Array<{ key: StatsRange; label: string }> = [
 
 export function DashboardView({
   onPlayTrackId,
+  onContinueFromLinux,
   onOpenWrapped,
   onSessionDeleted,
   onNotify,
   refreshTrigger
 }: {
   onPlayTrackId: (trackId: number) => void;
+  onContinueFromLinux?: (trackId: number, positionSec: number) => void;
   onOpenWrapped: (periodKey?: string) => void;
   onSessionDeleted: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
@@ -43,6 +45,7 @@ export function DashboardView({
   const [metric, setMetric] = useState<'plays' | 'minutes'>('plays');
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [wrappedPeriods, setWrappedPeriods] = useState<WrappedPeriodsResponse | null>(null);
+  const [liveItems, setLiveItems] = useState<LiveNowPlayingItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedBar, setSelectedBar] = useState<{ day: string; minutes: number; plays: number } | null>(null);
   const [confirmDeleteUuid, setConfirmDeleteUuid] = useState<string | null>(null);
@@ -91,6 +94,28 @@ export function DashboardView({
     void loadStats(range);
   }, [range, refreshTrigger]);
 
+  // Poll live Linux MPRIS Now-Playing status for real-time cross-device handoff
+  useEffect(() => {
+    let cancelled = false;
+    const poll = async () => {
+      if (!navigator.onLine) return;
+      try {
+        const res = await apiFetch('/api/now-playing/live', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as { items?: LiveNowPlayingItem[] };
+        if (!cancelled) setLiveItems(json.items || []);
+      } catch {
+        // ignore offline
+      }
+    };
+    void poll();
+    const id = setInterval(() => void poll(), 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, []);
+
   const maxDailyMin = Math.max(1, ...(stats?.dailyActivity.map((d) => d.minutes) || [1]));
 
   return (
@@ -106,6 +131,53 @@ export function DashboardView({
           </h2>
         </div>
       </div>
+
+      {/* Live "Playing on Linux" Cross-Device Handoff Card */}
+      {liveItems.length > 0 && (
+        <div className="space-y-2">
+          {liveItems.map((item) => {
+            const posM = Math.floor(item.positionSec / 60);
+            const posS = String(item.positionSec % 60).padStart(2, '0');
+            return (
+              <div
+                key={item.key}
+                className="rounded-2xl bg-emerald-500/10 border border-emerald-500/35 p-3.5 flex items-center justify-between gap-3 min-w-0"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="relative shrink-0">
+                    <CoverArt
+                      coverPath={item.coverPath}
+                      title={item.title}
+                      className="w-11 h-11 rounded-xl"
+                    />
+                    <span className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-zinc-950 animate-pulse" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-emerald-300">
+                      <Laptop className="w-3 h-3 shrink-0" />
+                      <span className="truncate">
+                        Playing on {item.deviceName} ({item.playerApp}) • {posM}:{posS}
+                      </span>
+                    </div>
+                    <div className="text-sm font-bold text-white truncate">{item.title}</div>
+                    <div className="text-xs text-zinc-400 truncate">{item.artist}</div>
+                  </div>
+                </div>
+                {item.playable && item.trackId && onContinueFromLinux && (
+                  <button
+                    type="button"
+                    onClick={() => onContinueFromLinux(item.trackId!, item.positionSec)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-500 text-zinc-950 text-xs font-bold hover:bg-emerald-400 active:scale-95 transition shrink-0 cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>Continue Here</span>
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Compact Mobile-First Filter Row */}
       <div className="flex items-center justify-between gap-2 min-w-0">

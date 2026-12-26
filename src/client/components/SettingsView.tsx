@@ -12,12 +12,14 @@ import {
   HardDrive,
   Image,
   Laptop,
+  ListMusic,
   Loader2,
   Plus,
   Send,
   ShieldCheck,
   Smartphone,
   Trash2,
+  Upload,
   Wifi,
   X
 } from 'lucide-react';
@@ -120,6 +122,8 @@ export function SettingsView({
   const [syncingCovers, setSyncingCovers] = useState(false);
   const [confirmClearAudio, setConfirmClearAudio] = useState(false);
   const [downloadingBackup, setDownloadingBackup] = useState<'sqlite' | 'json' | null>(null);
+  const [restoringJson, setRestoringJson] = useState(false);
+  const [importingM3u, setImportingM3u] = useState(false);
 
   // Artist merge
   const [sourceArtistId, setSourceArtistId] = useState<number>(0);
@@ -248,6 +252,78 @@ export function SettingsView({
       onNotify('error', 'Connect to home Wi-Fi to download a vault backup.');
     } finally {
       setDownloadingBackup(null);
+    }
+  };
+
+  const handleRestoreJsonBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setRestoringJson(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await apiFetch('/api/backup/restore-json', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(parsed)
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        restoredLikes?: number;
+        restoredPlaylists?: number;
+        restoredSessions?: number;
+      };
+      if (!res.ok || !json.ok) {
+        onNotify('error', json.error || 'Could not restore JSON backup.');
+        return;
+      }
+      onLibraryChanged();
+      onNotify(
+        'success',
+        `Restored ${json.restoredSessions ?? 0} plays, ${json.restoredPlaylists ?? 0} playlists & ${json.restoredLikes ?? 0} likes!`
+      );
+    } catch {
+      onNotify('error', 'Invalid JSON backup file or server unreachable.');
+    } finally {
+      setRestoringJson(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleImportM3u = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportingM3u(true);
+    try {
+      const content = await file.text();
+      const defaultName = file.name.replace(/\.(m3u8?|txt)$/i, '').trim();
+      const res = await apiFetch('/api/playlists/import-m3u', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: defaultName, content })
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        name?: string;
+        matched?: number;
+        total?: number;
+      };
+      if (!res.ok || !json.ok) {
+        onNotify('error', json.error || 'Could not import M3U playlist.');
+        return;
+      }
+      onLibraryChanged();
+      onNotify(
+        'success',
+        `Imported "${json.name}" (${json.matched}/${json.total} songs matched)!`
+      );
+    } catch {
+      onNotify('error', 'Connect to Wi-Fi/Hotspot to import M3U playlists.');
+    } finally {
+      setImportingM3u(false);
+      e.target.value = '';
     }
   };
 
@@ -856,6 +932,38 @@ export function SettingsView({
             )}
             <span>Export JSON Snapshot (.json)</span>
           </button>
+
+          <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-950 border border-emerald-500/35 text-emerald-300 text-xs font-semibold hover:bg-emerald-500/10 active:scale-[0.98] transition cursor-pointer">
+            {restoringJson ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Upload className="w-4 h-4" />
+            )}
+            <span>{restoringJson ? 'Restoring...' : 'Restore JSON Backup'}</span>
+            <input
+              type="file"
+              accept="application/json,.json"
+              disabled={restoringJson}
+              onChange={(e) => void handleRestoreJsonBackup(e)}
+              className="hidden"
+            />
+          </label>
+
+          <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-950 border border-indigo-500/35 text-indigo-300 text-xs font-semibold hover:bg-indigo-500/10 active:scale-[0.98] transition cursor-pointer">
+            {importingM3u ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <ListMusic className="w-4 h-4" />
+            )}
+            <span>{importingM3u ? 'Importing...' : 'Import M3U Playlist'}</span>
+            <input
+              type="file"
+              accept=".m3u,.m3u8,audio/x-mpegurl"
+              disabled={importingM3u}
+              onChange={(e) => void handleImportM3u(e)}
+              className="hidden"
+            />
+          </label>
         </div>
       </div>
 

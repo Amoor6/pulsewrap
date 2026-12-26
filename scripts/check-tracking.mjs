@@ -368,6 +368,55 @@ try {
   assert.equal(delRes.status, 200);
   assert.equal((await api('/api/stats?range=all')).summary.rangePlays, 3);
   console.log('Passed SQLite/JSON Vault Backup and session deletion cleanup.');
+
+  // Wave 2 APIs: Track cover upload, M3U export/import, JSON restore, Live Linux MPRIS handoff, track delete
+  const trackCoverForm = new FormData();
+  trackCoverForm.append('file', new Blob([tinyPng], { type: 'image/png' }), 'song.png');
+  const trackCoverRes = await fetch(`${origin}/api/tracks/${alpha}/cover`, {
+    method: 'POST',
+    body: trackCoverForm
+  });
+  assert.equal(trackCoverRes.status, 200);
+  const trackCoverJson = await trackCoverRes.json();
+  assert.ok(trackCoverJson.cover_path?.startsWith('track-'));
+
+  const m3uRes = await fetch(`${origin}/api/playlists/${createdPl.playlistId}/m3u`);
+  assert.equal(m3uRes.status, 200);
+  const m3uText = await m3uRes.text();
+  assert.ok(m3uText.startsWith('#EXTM3U') && m3uText.includes('Alpha') && m3uText.includes('Bravo'));
+
+  const importedM3u = await api('/api/playlists/import-m3u', {
+    name: 'Imported Mix',
+    content: m3uText
+  });
+  assert.equal(importedM3u.matched, 2);
+
+  // Restore deleted session from earlier JSON backup snapshot (idempotent merge)
+  const restored = await api('/api/backup/restore-json', jsonBackup);
+  assert.equal(restored.restoredSessions, 1);
+  assert.equal((await api('/api/stats?range=all')).summary.rangePlays, 4);
+
+  // Live Linux MPRIS Now-Playing heartbeat & clear
+  await api('/api/mpris/now-playing', {
+    device: { id: 'linux-mpris-test', nickname: 'Test Linux' },
+    playerApp: 'Amberol',
+    status: 'Playing',
+    artist: 'Test Artist',
+    title: 'Alpha',
+    durationSec: 33,
+    positionSec: 12
+  });
+  const liveNow = await api('/api/now-playing/live');
+  assert.equal(liveNow.items.length, 1);
+  assert.equal(liveNow.items[0].trackId, alpha);
+  assert.equal(liveNow.items[0].positionSec, 12);
+  await api('/api/mpris/now-playing', {
+    device: { id: 'linux-mpris-test', nickname: 'Test Linux' },
+    playerApp: 'Amberol',
+    status: 'Stopped'
+  });
+  assert.equal((await api('/api/now-playing/live')).items.length, 0);
+  console.log('Passed Wave 2 track cover, M3U export/import, JSON Vault restore, and live Linux handoff.');
 } finally {
   db?.close();
   for (const socket of sockets) socket.close();

@@ -17,6 +17,22 @@ export interface Track {
   has_lyrics?: number;
   play_count: number;
   listened_minutes: number;
+  last_played_at?: string | null;
+}
+
+export interface LiveNowPlayingItem {
+  key: string;
+  deviceId: string;
+  deviceName: string;
+  playerApp: string;
+  trackId: number | null;
+  title: string;
+  artist: string;
+  coverPath: string | null;
+  playable: boolean;
+  positionSec: number;
+  durationSec: number;
+  updatedAt: number;
 }
 
 export interface Artist {

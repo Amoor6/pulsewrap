@@ -450,6 +450,76 @@ export async function enrichTrackOnline(
   return true;
 }
 
+export interface EnrichTrackResult {
+  title: string | null;
+  artistName: string | null;
+  album: string | null;
+  genre: string | null;
+  releaseYear: number | null;
+  coverPath: string | null;
+}
+
+export async function lookupTrackMetadataOnline(
+  trackId: number,
+  artistName: string,
+  title: string
+): Promise<EnrichTrackResult | null> {
+  const cleanArtist =
+    artistName && artistName.trim().toLowerCase() !== 'unknown artist' ? cleanText(artistName) : '';
+  const cleanTitle = cleanText(title) || title.trim();
+  const term = `${cleanArtist} ${cleanTitle}`.trim();
+  if (!term) return null;
+
+  const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=1`;
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(5000),
+    headers: { 'User-Agent': 'PulseWrap/1.2' }
+  });
+  if (!res.ok) return null;
+
+  const data = (await res.json()) as {
+    results?: Array<{
+      trackName?: string;
+      artistName?: string;
+      primaryGenreName?: string;
+      releaseDate?: string;
+      collectionName?: string;
+      artworkUrl100?: string;
+    }>;
+  };
+  const hit = data.results?.[0];
+  if (!hit) return null;
+
+  let savedCover: string | null = null;
+  if (hit.artworkUrl100) {
+    const hiResUrl = hit.artworkUrl100.replace('100x100bb', '600x600bb');
+    try {
+      const imgRes = await fetch(hiResUrl, { signal: AbortSignal.timeout(5000) });
+      if (imgRes.ok) {
+        const buf = Buffer.from(await imgRes.arrayBuffer());
+        const picHash = crypto.createHash('md5').update(buf).digest('hex');
+        savedCover = `${picHash}.jpg`;
+        const dest = path.join(COVERS_DIR, savedCover);
+        if (!fs.existsSync(dest)) {
+          fs.writeFileSync(dest, buf);
+        }
+        db.prepare('UPDATE tracks SET cover_path = ?, enriched = 1 WHERE id = ?').run(savedCover, trackId);
+      }
+    } catch {
+      // ignore cover fetch timeout
+    }
+  }
+
+  return {
+    title: hit.trackName?.trim() || null,
+    artistName: hit.artistName?.trim() || null,
+    album: hit.collectionName?.trim() || null,
+    genre: hit.primaryGenreName?.trim() || null,
+    releaseYear: hit.releaseDate ? Number(hit.releaseDate.slice(0, 4)) || null : null,
+    coverPath: savedCover
+  };
+}
+
 export function matchOrCreateMprisTrack(
   rawArtist: string,
   rawTitle: string,

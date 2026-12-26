@@ -21,6 +21,7 @@ import {
   fetchArtistCoverOnline,
   findOrCreateArtist,
   indexAudioFile,
+  lookupTrackMetadataOnline,
   matchOrCreateMprisTrack,
   normalizeKey
 } from './metadata.js';
@@ -194,7 +195,8 @@ app.on(['GET', 'POST'], '/api/library', async (c) => {
         CASE WHEN t.file_path IS NOT NULL THEN 1 ELSE 0 END AS playable,
         CASE WHEN t.lyrics_synced IS NOT NULL OR t.lyrics_plain IS NOT NULL THEN 1 ELSE 0 END AS has_lyrics,
         COALESCE(SUM(ps.counted_as_play), 0) AS play_count,
-        ROUND(COALESCE(SUM(ps.active_seconds), 0) / 60.0, 1) AS listened_minutes
+        ROUND(COALESCE(SUM(ps.active_seconds), 0) / 60.0, 1) AS listened_minutes,
+        MAX(ps.started_at) AS last_played_at
       FROM tracks t
       JOIN artists a ON a.id = t.artist_id
       LEFT JOIN play_sessions ps ON ps.track_id = t.id
@@ -388,6 +390,62 @@ app.post('/api/likes/sync', async (c) => {
   return c.json({ ok: true, applied });
 });
 
+// Upload custom cover art for an individual track
+app.post('/api/tracks/:id/cover', async (c) => {
+  const trackId = Number(c.req.param('id'));
+  const existing = db.prepare('SELECT id FROM tracks WHERE id = ?').get(trackId);
+  if (!existing) return c.json({ ok: false, error: 'Track not found' }, 404);
+
+  const body = await c.req.parseBody();
+  const file = body['file'];
+  if (!(file instanceof File)) {
+    return c.json({ ok: false, error: 'Image file required' }, 400);
+  }
+  const buf = Buffer.from(await file.arrayBuffer());
+  if (buf.length > 10 * 1024 * 1024) {
+    return c.json({ ok: false, error: 'Image must be under 10 MB' }, 400);
+  }
+  const lowerName = file.name.toLowerCase();
+  const ext = lowerName.endsWith('.png')
+    ? 'png'
+    : lowerName.endsWith('.webp')
+      ? 'webp'
+      : 'jpg';
+  const picHash = crypto.createHash('md5').update(buf).digest('hex');
+  const filename = `track-${picHash}.${ext}`;
+  const dest = path.join(COVERS_DIR, filename);
+  if (!fs.existsSync(dest)) {
+    fs.writeFileSync(dest, buf);
+  }
+  db.prepare('UPDATE tracks SET cover_path = ? WHERE id = ?').run(filename, trackId);
+  return c.json({ ok: true, cover_path: filename });
+});
+
+// 1-Tap Online Metadata & Cover Auto-Fix for messy Telegram/local tracks
+app.post('/api/tracks/:id/enrich', async (c) => {
+  const trackId = Number(c.req.param('id'));
+  const row = db
+    .prepare(`
+      SELECT t.id, t.title, a.name AS artist_name
+      FROM tracks t
+      JOIN artists a ON a.id = t.artist_id
+      WHERE t.id = ?
+    `)
+    .get(trackId) as { id: number; title: string; artist_name: string } | undefined;
+  if (!row) return c.json({ ok: false, error: 'Track not found' }, 404);
+
+  const body = (await c.req.json().catch(() => ({}))) as { title?: string; artistName?: string };
+  const match = await lookupTrackMetadataOnline(
+    trackId,
+    body.artistName ?? row.artist_name,
+    body.title ?? row.title
+  );
+  if (!match) {
+    return c.json({ ok: false, error: 'No online metadata match found.' }, 404);
+  }
+  return c.json({ ok: true, match });
+});
+
 // Lyrics: Get (with optional LRCLIB auto-fetch), Search, and Save
 app.get('/api/tracks/:id/lyrics', async (c) => {
   const trackId = Number(c.req.param('id'));
@@ -512,9 +570,27 @@ app.post('/api/artists/:id/cover', async (c) => {
 
 app.delete('/api/tracks/:id', (c) => {
   const trackId = Number(c.req.param('id'));
+  const deleteFile = c.req.query('deleteFile') === '1';
+  const existing = db
+    .prepare('SELECT id, file_path FROM tracks WHERE id = ?')
+    .get(trackId) as { id: number; file_path: string | null } | undefined;
+  if (!existing) return c.json({ ok: false, error: 'Track not found' }, 404);
+
   db.prepare('DELETE FROM tracks WHERE id = ?').run(trackId);
   db.prepare('DELETE FROM artists WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks)').run();
-  return c.json({ ok: true });
+
+  let deletedFile = false;
+  if (deleteFile && existing.file_path) {
+    try {
+      if (fs.existsSync(existing.file_path)) {
+        fs.unlinkSync(existing.file_path);
+        deletedFile = true;
+      }
+    } catch (err) {
+      console.warn(`[tracks] Could not unlink ${existing.file_path}:`, err);
+    }
+  }
+  return c.json({ ok: true, deletedFile });
 });
 
 function qualityScore(audioQuality: string | null, fileSize: number): number {
@@ -920,6 +996,91 @@ app.delete('/api/sessions/:uuid', (c) => {
   return c.json({ ok: true, deleted: res.changes });
 });
 
+// Live Linux MPRIS Now-Playing Handoff State (in-memory, auto-expires after 15s)
+interface LiveMprisEntry {
+  key: string;
+  deviceId: string;
+  deviceName: string;
+  playerApp: string;
+  trackId: number | null;
+  title: string;
+  artist: string;
+  coverPath: string | null;
+  playable: boolean;
+  positionSec: number;
+  durationSec: number;
+  updatedAt: number;
+}
+
+const liveNowPlaying = new Map<string, LiveMprisEntry>();
+
+app.post('/api/mpris/now-playing', async (c) => {
+  const body = (await c.req.json()) as {
+    device: { id: string; nickname: string };
+    playerApp: string;
+    status: 'Playing' | 'Paused' | 'Stopped';
+    artist?: string;
+    title?: string;
+    durationSec?: number;
+    positionSec?: number;
+    fileUrl?: string;
+  };
+  if (!body.device?.id || !body.playerApp) return c.json({ ok: false }, 400);
+  const key = `${body.device.id}::${body.playerApp}`;
+  if (body.status !== 'Playing' || !body.title?.trim()) {
+    liveNowPlaying.delete(key);
+    return c.json({ ok: true });
+  }
+
+  const trackId = matchOrCreateMprisTrack(
+    body.artist || 'Unknown Artist',
+    body.title,
+    body.durationSec || 0,
+    body.fileUrl
+  );
+  const row = db
+    .prepare(`
+      SELECT t.id, t.title, a.name AS artist_name, t.cover_path, t.file_path
+      FROM tracks t
+      JOIN artists a ON a.id = t.artist_id
+      WHERE t.id = ?
+    `)
+    .get(trackId) as
+    | { id: number; title: string; artist_name: string; cover_path: string | null; file_path: string | null }
+    | undefined;
+
+  liveNowPlaying.set(key, {
+    key,
+    deviceId: body.device.id,
+    deviceName: body.device.nickname || 'Linux',
+    playerApp: body.playerApp,
+    trackId: row?.id ?? trackId,
+    title: row?.title || body.title,
+    artist: row?.artist_name || body.artist || 'Unknown Artist',
+    coverPath: row?.cover_path ?? null,
+    playable: Boolean(row?.file_path),
+    positionSec: Math.max(0, Math.round(body.positionSec || 0)),
+    durationSec: Math.max(0, Math.round(body.durationSec || 0)),
+    updatedAt: Date.now()
+  });
+
+  return c.json({ ok: true, trackId });
+});
+
+app.get('/api/now-playing/live', (c) => {
+  const now = Date.now();
+  const active: LiveMprisEntry[] = [];
+  for (const [k, entry] of liveNowPlaying.entries()) {
+    if (now - entry.updatedAt > 15_000) {
+      liveNowPlaying.delete(k);
+    } else {
+      active.push(entry);
+    }
+  }
+  c.header('Cache-Control', 'no-store');
+  return c.json({ ok: true, items: active });
+});
+
 // Native Linux Music Player (MPRIS) Session Endpoint (Modular: works locally or from a 2nd Linux PC!)
 app.post('/api/mpris/session', async (c) => {
   const body = (await c.req.json()) as {
@@ -1121,6 +1282,157 @@ app.delete('/api/playlists/:id', (c) => {
   return c.json({ ok: true });
 });
 
+// Export a playlist as standard #EXTM3U
+app.get('/api/playlists/:id/m3u', (c) => {
+  const playlistId = Number(c.req.param('id'));
+  const pl = db.prepare('SELECT id, name FROM playlists WHERE id = ?').get(playlistId) as
+    | { id: number; name: string }
+    | undefined;
+  if (!pl) return c.json({ ok: false, error: 'Playlist not found' }, 404);
+
+  const rows = db
+    .prepare(`
+      SELECT t.title, a.name AS artist_name, t.duration_sec, t.file_path
+      FROM playlist_tracks pt
+      JOIN tracks t ON t.id = pt.track_id
+      JOIN artists a ON a.id = t.artist_id
+      WHERE pt.playlist_id = ?
+      ORDER BY pt.position ASC
+    `)
+    .all(playlistId) as Array<{
+    title: string;
+    artist_name: string;
+    duration_sec: number;
+    file_path: string | null;
+  }>;
+
+  const lines = ['#EXTM3U', `#PLAYLIST:${pl.name}`];
+  for (const r of rows) {
+    const dur = Math.round(r.duration_sec || -1);
+    lines.push(`#EXTINF:${dur},${r.artist_name} - ${r.title}`);
+    lines.push(r.file_path || `${r.artist_name} - ${r.title}.mp3`);
+  }
+  const content = lines.join('\n') + '\n';
+  const safeName = pl.name.replace(/[^a-zA-Z0-9._-]+/g, '_') || 'playlist';
+  const buf = Buffer.from(content, 'utf8');
+  return new Response(buf, {
+    status: 200,
+    headers: {
+      'Content-Type': 'audio/x-mpegurl; charset=utf-8',
+      'Content-Disposition': `attachment; filename="${safeName}.m3u8"`,
+      'Content-Length': String(buf.length),
+      'Access-Control-Allow-Origin': '*'
+    }
+  });
+});
+
+// Import an M3U / M3U8 playlist by matching existing library tracks
+app.post('/api/playlists/import-m3u', async (c) => {
+  const body = (await c.req.json()) as { name?: string; content?: string };
+  const raw = body.content || '';
+  if (!raw.trim()) return c.json({ ok: false, error: 'Empty M3U playlist' }, 400);
+
+  const allTracks = db
+    .prepare(`
+      SELECT t.id, t.title, t.normalized_title, t.file_path, a.name AS artist_name, a.normalized_name AS normalized_artist
+      FROM tracks t
+      JOIN artists a ON a.id = t.artist_id
+    `)
+    .all() as Array<{
+    id: number;
+    title: string;
+    normalized_title: string;
+    file_path: string | null;
+    artist_name: string;
+    normalized_artist: string;
+  }>;
+
+  const byBasename = new Map<string, number>();
+  const byArtistTitle = new Map<string, number>();
+  const byTitleOnly = new Map<string, number>();
+  for (const t of allTracks) {
+    if (t.file_path) {
+      byBasename.set(path.basename(t.file_path).toLowerCase(), t.id);
+    }
+    byArtistTitle.set(`${t.normalized_artist}::${t.normalized_title}`, t.id);
+    if (!byTitleOnly.has(t.normalized_title)) {
+      byTitleOnly.set(t.normalized_title, t.id);
+    }
+  }
+
+  let parsedName = body.name?.trim() || '';
+  let pendingExtInf: string | null = null;
+  const matchedIds: number[] = [];
+  const seen = new Set<number>();
+  let totalEntries = 0;
+
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (line.startsWith('#PLAYLIST:')) {
+      if (!parsedName) parsedName = line.slice('#PLAYLIST:'.length).trim();
+      continue;
+    }
+    if (line.startsWith('#EXTINF:')) {
+      const comma = line.indexOf(',');
+      pendingExtInf = comma >= 0 ? line.slice(comma + 1).trim() : null;
+      continue;
+    }
+    if (line.startsWith('#')) continue;
+
+    totalEntries++;
+    let hitId: number | undefined;
+
+    // 1. Exact file basename match
+    const base = path.basename(line.replace(/\\/g, '/')).toLowerCase();
+    hitId = byBasename.get(base);
+
+    // 2. #EXTINF "Artist - Title" match
+    if (!hitId && pendingExtInf) {
+      const parts = pendingExtInf.split(/\s+[-–—]\s+/);
+      if (parts.length >= 2) {
+        const na = normalizeKey(parts[0]);
+        const nt = normalizeKey(parts.slice(1).join(' - '));
+        hitId = byArtistTitle.get(`${na}::${nt}`) ?? byTitleOnly.get(nt);
+      } else {
+        hitId = byTitleOnly.get(normalizeKey(pendingExtInf));
+      }
+    }
+
+    // 3. Fallback filename stem match
+    if (!hitId) {
+      const stem = path.basename(base, path.extname(base));
+      const parts = stem.split(/\s+[-–—]\s+/);
+      if (parts.length >= 2) {
+        hitId = byArtistTitle.get(`${normalizeKey(parts[0])}::${normalizeKey(parts.slice(1).join(' - '))}`);
+      }
+      if (!hitId) {
+        hitId = byTitleOnly.get(normalizeKey(stem));
+      }
+    }
+
+    pendingExtInf = null;
+    if (hitId && !seen.has(hitId)) {
+      seen.add(hitId);
+      matchedIds.push(hitId);
+    }
+  }
+
+  const finalName = parsedName || `Imported Playlist (${new Date().toISOString().slice(0, 10)})`;
+  if (!matchedIds.length) {
+    return c.json({ ok: false, error: `Matched 0 of ${totalEntries} songs against your library.` }, 400);
+  }
+
+  const res = db
+    .prepare('INSERT INTO playlists (name, description) VALUES (?, ?)')
+    .run(finalName, `Imported from M3U (${matchedIds.length}/${totalEntries} matched)`);
+  const playlistId = Number(res.lastInsertRowid);
+  const ins = db.prepare('INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)');
+  matchedIds.forEach((tid, idx) => ins.run(playlistId, tid, idx));
+
+  return c.json({ ok: true, playlistId, name: finalName, matched: matchedIds.length, total: totalEntries });
+});
+
 app.post('/api/playlists/:id/cover', async (c) => {
   const playlistId = Number(c.req.param('id'));
   const existing = db.prepare('SELECT id FROM playlists WHERE id = ?').get(playlistId);
@@ -1220,6 +1532,165 @@ app.get('/api/backup/json', (c) => {
       'Cache-Control': 'no-store'
     }
   });
+});
+
+// Safe idempotent JSON Vault Restore (merges likes, playlists, devices & play_sessions without duplicates)
+app.post('/api/backup/restore-json', async (c) => {
+  const payload = (await c.req.json()) as {
+    artists?: Array<{ id: number; name: string; normalized_name?: string }>;
+    tracks?: Array<{
+      id: number;
+      title: string;
+      normalized_title?: string;
+      artist_id: number;
+      album?: string | null;
+      genre?: string | null;
+      release_year?: number | null;
+      duration_sec?: number;
+      is_liked?: number;
+      liked_at?: string | null;
+    }>;
+    playlists?: Array<{
+      id: number;
+      name: string;
+      description?: string | null;
+      is_wrapped?: number;
+      wrapped_key?: string | null;
+    }>;
+    playlist_tracks?: Array<{ playlist_id: number; track_id: number; position: number }>;
+    devices?: Array<{ id: string; nickname: string; platform: string }>;
+    play_sessions?: Array<{
+      uuid: string;
+      track_id: number;
+      device_id: string;
+      player_app?: string;
+      started_at: string;
+      ended_at?: string;
+      active_seconds: number;
+      counted_as_play?: number;
+      was_offline?: number;
+    }>;
+  };
+
+  if (!payload || typeof payload !== 'object' || !Array.isArray(payload.tracks)) {
+    return c.json({ ok: false, error: 'Invalid PulseWrap JSON backup file.' }, 400);
+  }
+
+  const artistNameByOldId = new Map<number, string>();
+  for (const a of payload.artists || []) {
+    if (a?.id && a?.name) artistNameByOldId.set(a.id, a.name);
+  }
+
+  const trackIdMap = new Map<number, number>();
+  let restoredLikes = 0;
+  let restoredPlaylists = 0;
+  let restoredSessions = 0;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const d of payload.devices || []) {
+      if (d?.id) ensureDevice(d.id, d.nickname || 'Restored Device', d.platform || 'Web');
+    }
+
+    for (const t of payload.tracks || []) {
+      if (!t?.id || !t?.title) continue;
+      const artistName = artistNameByOldId.get(t.artist_id) || 'Unknown Artist';
+      const newArtistId = findOrCreateArtist(artistName);
+      const normTitle = t.normalized_title || normalizeKey(t.title) || t.title.toLowerCase();
+
+      const existing = db
+        .prepare('SELECT id, is_liked FROM tracks WHERE artist_id = ? AND normalized_title = ? LIMIT 1')
+        .get(newArtistId, normTitle) as { id: number; is_liked: number } | undefined;
+
+      let localTrackId: number;
+      if (existing) {
+        localTrackId = existing.id;
+      } else {
+        const ins = db
+          .prepare(`
+            INSERT INTO tracks (title, normalized_title, artist_id, album, genre, release_year, duration_sec, source_origin)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'mpris')
+          `)
+          .run(
+            t.title,
+            normTitle,
+            newArtistId,
+            t.album ?? null,
+            t.genre ?? null,
+            t.release_year ?? null,
+            t.duration_sec ?? 0
+          );
+        localTrackId = Number(ins.lastInsertRowid);
+      }
+
+      trackIdMap.set(t.id, localTrackId);
+      if (t.is_liked && (!existing || !existing.is_liked)) {
+        db.prepare('UPDATE tracks SET is_liked = 1, liked_at = COALESCE(liked_at, ?) WHERE id = ?').run(
+          t.liked_at || new Date().toISOString(),
+          localTrackId
+        );
+        restoredLikes++;
+      }
+    }
+
+    const playlistIdMap = new Map<number, number>();
+    for (const pl of payload.playlists || []) {
+      if (!pl?.id || !pl?.name) continue;
+      const existing = db
+        .prepare('SELECT id FROM playlists WHERE lower(name) = lower(?) LIMIT 1')
+        .get(pl.name) as { id: number } | undefined;
+      if (existing) {
+        playlistIdMap.set(pl.id, existing.id);
+      } else {
+        const res = db
+          .prepare('INSERT INTO playlists (name, description, is_wrapped, wrapped_key) VALUES (?, ?, ?, ?)')
+          .run(pl.name, pl.description ?? null, pl.is_wrapped ? 1 : 0, pl.wrapped_key ?? null);
+        playlistIdMap.set(pl.id, Number(res.lastInsertRowid));
+        restoredPlaylists++;
+      }
+    }
+
+    const insPt = db.prepare(
+      'INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, ?)'
+    );
+    for (const pt of payload.playlist_tracks || []) {
+      const newPl = playlistIdMap.get(pt.playlist_id);
+      const newTr = trackIdMap.get(pt.track_id);
+      if (newPl && newTr) insPt.run(newPl, newTr, pt.position ?? 0);
+    }
+
+    const insSess = db.prepare(`
+      INSERT OR IGNORE INTO play_sessions (
+        uuid, track_id, device_id, player_app, started_at, ended_at,
+        active_seconds, counted_as_play, was_offline
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const s of payload.play_sessions || []) {
+      if (!s?.uuid || !s?.device_id) continue;
+      const newTr = trackIdMap.get(s.track_id);
+      if (!newTr) continue;
+      ensureDevice(s.device_id, 'Restored Device', 'Web');
+      const r = insSess.run(
+        s.uuid,
+        newTr,
+        s.device_id,
+        s.player_app || 'PulseWrap PWA',
+        s.started_at,
+        s.ended_at || s.started_at,
+        s.active_seconds || 0,
+        s.counted_as_play ? 1 : (s.active_seconds >= 30 ? 1 : 0),
+        s.was_offline ? 1 : 0
+      );
+      if (r.changes > 0) restoredSessions++;
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return c.json({ ok: true, restoredLikes, restoredPlaylists, restoredSessions });
 });
 
 // Static Built PWA Frontend Serving
