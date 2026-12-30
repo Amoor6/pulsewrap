@@ -1,0 +1,14 @@
+node_modules
+data
+.git
+.github
+*.log
+*.tsbuildinfo
+.env
+.env.*
+docs
+scripts
+src/client
+src/tracker
+public
+!dist/client
