@@ -11,19 +11,67 @@ import { serve, createAdaptorServer } from '@hono/node-server';
 import {
   CERTS_DIR,
   COVERS_DIR,
+  DB_PATH,
   PROJECT_ROOT,
+  STAGING_DIR,
   getLanAddresses,
   loadSettings,
   saveSettings
 } from './config.js';
-import { db, ensureDevice } from './db.js';
 import {
+  checkLoginRateLimit,
+  clearAuthSessionCookie,
+  clearLoginFailures,
+  createAuthMiddleware,
+  ensureAuthSecrets,
+  generateToken,
+  getClientIp,
+  hashPassword,
+  isRequestAuthenticated,
+  recordLoginFailure,
+  setAuthSessionCookie,
+  verifyPassword
+} from './auth.js';
+import {
+  clearStreamCache,
+  configureS3Cors,
+  createPresignedGetUrl,
+  deleteS3ObjectIfUnreferenced,
+  getCachedAudioPath,
+  getMigrationStatus,
+  getStreamCacheStats,
+  isS3Configured,
+  listS3Backups,
+  runS3VaultBackup,
+  s3GetObjectResponse,
+  startLocalToS3Migration,
+  startS3BackupScheduler,
+  stopLocalToS3Migration,
+  testS3Connection,
+  warmStreamCacheInBackground
+} from './s3.js';
+import { db, ensureDevice, updateDeviceStorage } from './db.js';
+import {
+  KNOWN_MPRIS_PLAYERS,
+  normalizePlayerKey,
+  shouldTrackMprisPlayback
+} from './mpris-filter.js';
+import {
+  cleanupOrphanArtists,
   fetchArtistCoverOnline,
   findOrCreateArtist,
+  getTrackAlbumArtistMap,
+  getTrackArtistMap,
   indexAudioFile,
   lookupTrackMetadataOnline,
   matchOrCreateMprisTrack,
-  normalizeKey
+  migrateExistingMultiArtistTracks,
+  normalizeKey,
+  refreshTrackAlbumArtistCache,
+  resolveArtistIds,
+  resolveUniqueFilePath,
+  setTrackAlbumArtists,
+  setTrackArtists
 } from './metadata.js';
 import {
   autoFetchTrackLyrics,
@@ -35,17 +83,64 @@ import {
 import {
   getWatchedDirectories,
   isAudioFile,
-  pruneMissingFiles,
-  reconcileTrackOrigins,
+  pruneMissingFilesAsync,
   scanLibraryNow,
   startLibraryWatcher
 } from './scanner.js';
 import { getDashboardStats, getWrappedReport, listWrappedPeriods, type StatsRange } from './stats.js';
 import { getTelegramStatus, restartTelegramBot } from './telegram.js';
+import {
+  activateProxy,
+  clearDeadProxies,
+  clickBotButton,
+  deleteProxy,
+  getBotMessages,
+  getTgClientStatus,
+  importProxies,
+  initTgClientIfConfigured,
+  listSyncableChats,
+  logoutTgClient,
+  pingAllProxies,
+  previewChatAudio,
+  queueMessageDownload,
+  requestQrLogin,
+  searchBot,
+  submitCode,
+  submitPassword,
+  submitPhone,
+  syncChatAudio,
+  updateProxy,
+  updateTgClientConfig
+} from './tg-client.js';
+import {
+  checkDownloaderTools,
+  detectLocalProxies,
+  exportLibraryNames,
+  extractAndAnnotateSongs,
+  getDownloaderStatus,
+  queueDirectDownload,
+  retryFailedDownloads,
+  searchMusic,
+  startBulkDownload,
+  stopBulkDownload
+} from './downloader.js';
+import {
+  annotateSpotifyTracks,
+  fetchSpotifyPlaylistFromUrl,
+  parseSpotifyCsv,
+  syncSpotifyPlaylistToLibrary
+} from './spotify-import.js';
 
 const app = new Hono();
 
-app.use('*', cors());
+app.use(
+  '*',
+  cors({
+    origin: (origin) => origin || '*',
+    credentials: true
+  })
+);
+app.use('/api/*', createAuthMiddleware());
 
 const MIME_BY_EXT: Record<string, string> = {
   '.mp3': 'audio/mpeg',
@@ -92,16 +187,68 @@ function getCertSanIps(): string[] {
   }
 }
 
+let certCheckInProgress = false;
+
+function ensureCertCoversCurrentIps(httpsServer?: https.Server): void {
+  if (certCheckInProgress || !hasHttpsCerts()) return;
+  const scriptPath = path.join(PROJECT_ROOT, 'scripts', 'setup-https.sh');
+  if (!fs.existsSync(scriptPath)) return;
+
+  const currentIps = getLanAddresses();
+  const certIps = new Set(getCertSanIps());
+  const missing = currentIps.filter((ip) => ip && !certIps.has(ip));
+  if (!missing.length) return;
+
+  certCheckInProgress = true;
+  try {
+    execFileSync('bash', [scriptPath], {
+      timeout: 15000,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        PATH: `${process.env.PATH || ''}:/usr/local/bin:/usr/bin:/bin`
+      }
+    });
+    if (httpsServer) {
+      httpsServer.setSecureContext({
+        cert: fs.readFileSync(path.join(CERTS_DIR, 'server.pem')),
+        key: fs.readFileSync(path.join(CERTS_DIR, 'server-key.pem')),
+        ecdhCurve: 'X25519:P-256'
+      });
+    }
+    console.log(`[PulseWrap] Auto-renewed HTTPS cert for new LAN IP(s): ${missing.join(', ')}`);
+  } catch (err) {
+    console.warn('[PulseWrap] Could not auto-renew HTTPS cert:', (err as Error).message);
+  } finally {
+    certCheckInProgress = false;
+  }
+}
+
 // Health & Network Discovery (for easy multi-device, hotspot & iPhone auto-failover)
 app.get('/api/health', (c) => {
   const settings = loadSettings();
+  const authenticated = isRequestAuthenticated(c);
+  const authRequired = Boolean(settings.authEnabled);
+  const host = os.hostname();
+
+  if (authRequired && !authenticated) {
+    return c.json({
+      ok: true,
+      hostname: host,
+      httpPort: settings.httpPort,
+      httpsPort: settings.httpsPort,
+      httpsReady: hasHttpsCerts(),
+      authRequired: true,
+      authenticated: false
+    });
+  }
+
   const lanIps = getLanAddresses();
   const certIps = getCertSanIps();
   const allIps = Array.from(new Set([...lanIps, ...certIps]));
   const trackCount = (db.prepare('SELECT COUNT(*) as c FROM tracks').get() as { c: number }).c;
   const httpsReady = hasHttpsCerts();
   const rootCaAvailable = Boolean(findRootCaPath());
-  const host = os.hostname();
   const endpoints = httpsReady
     ? [
         ...allIps.map((ip) => `https://${ip}:${settings.httpsPort}`),
@@ -125,7 +272,116 @@ app.get('/api/health', (c) => {
     primaryHttpsUrl: lanIps[0] ? `https://${lanIps[0]}:${settings.httpsPort}` : null,
     primaryHttpUrl: lanIps[0] ? `http://${lanIps[0]}:${settings.httpPort}` : null,
     trackCount,
-    telegram: getTelegramStatus()
+    telegram: getTelegramStatus(),
+    authRequired,
+    authenticated
+  });
+});
+
+// Single-User VPS Auth Endpoints (HttpOnly cookie for iOS Safari <audio> + API token for MPRIS)
+app.get('/api/auth/status', (c) => {
+  const settings = loadSettings();
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    ok: true,
+    authEnabled: Boolean(settings.authEnabled),
+    authenticated: isRequestAuthenticated(c)
+  });
+});
+
+app.post('/api/auth/login', async (c) => {
+  const settings = loadSettings();
+  if (!settings.authEnabled) {
+    return c.json({ ok: true, authenticated: true });
+  }
+  const ip = getClientIp(c);
+  const limit = checkLoginRateLimit(ip);
+  if (!limit.allowed) {
+    return c.json(
+      { ok: false, error: `Too many failed attempts. Try again in ${limit.retryAfterSec}s.` },
+      429
+    );
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { password?: string };
+  if (!verifyPassword(body.password || '', settings.authPasswordHash)) {
+    recordLoginFailure(ip);
+    return c.json({ ok: false, error: 'Invalid password.' }, 401);
+  }
+  clearLoginFailures(ip);
+  setAuthSessionCookie(c);
+  return c.json({ ok: true, authenticated: true });
+});
+
+app.post('/api/auth/logout', (c) => {
+  clearAuthSessionCookie(c);
+  return c.json({ ok: true });
+});
+
+app.get('/api/auth/config', (c) => {
+  ensureAuthSecrets();
+  const settings = loadSettings();
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    ok: true,
+    authEnabled: Boolean(settings.authEnabled),
+    hasPassword: Boolean(settings.authPasswordHash || process.env.PULSEWRAP_PASSWORD),
+    apiToken: settings.authApiToken || ''
+  });
+});
+
+app.put('/api/auth/config', async (c) => {
+  const settings = loadSettings();
+  const body = (await c.req.json().catch(() => ({}))) as {
+    authEnabled?: boolean;
+    currentPassword?: string;
+    newPassword?: string;
+    regenerateApiToken?: boolean;
+  };
+
+  const patch: Partial<ReturnType<typeof loadSettings>> = {};
+  const hasExistingPassword = Boolean(settings.authPasswordHash || process.env.PULSEWRAP_PASSWORD);
+
+  if (body.newPassword !== undefined && body.newPassword.length > 0) {
+    if (settings.authEnabled && hasExistingPassword) {
+      if (!verifyPassword(body.currentPassword || '', settings.authPasswordHash)) {
+        return c.json({ ok: false, error: 'Current password is incorrect.' }, 403);
+      }
+    }
+    if (body.newPassword.length < 4) {
+      return c.json({ ok: false, error: 'Password must be at least 4 characters.' }, 400);
+    }
+    patch.authPasswordHash = hashPassword(body.newPassword);
+  }
+
+  if (typeof body.authEnabled === 'boolean') {
+    if (body.authEnabled && !patch.authPasswordHash && !hasExistingPassword) {
+      return c.json({ ok: false, error: 'Set a password before enabling Passcode Lock.' }, 400);
+    }
+    if (!body.authEnabled && settings.authEnabled && hasExistingPassword) {
+      if (!verifyPassword(body.currentPassword || '', settings.authPasswordHash)) {
+        return c.json({ ok: false, error: 'Enter your current password to disable Passcode Lock.' }, 403);
+      }
+    }
+    patch.authEnabled = body.authEnabled;
+    if (body.authEnabled && !settings.authApiToken) {
+      patch.authApiToken = generateToken();
+    }
+  }
+
+  if (body.regenerateApiToken) {
+    patch.authApiToken = generateToken();
+  }
+
+  const updated = saveSettings(patch);
+  ensureAuthSecrets();
+  if (updated.authEnabled) {
+    setAuthSessionCookie(c);
+  }
+  return c.json({
+    ok: true,
+    authEnabled: Boolean(updated.authEnabled),
+    hasPassword: Boolean(updated.authPasswordHash || process.env.PULSEWRAP_PASSWORD),
+    apiToken: updated.authApiToken || ''
   });
 });
 
@@ -178,10 +434,8 @@ app.on(['GET', 'POST'], '/api/library', async (c) => {
   if (!Array.isArray(receiptIds) || receiptIds.some((id) => typeof id !== 'string')) {
     return c.json({ error: 'Invalid receipt IDs' }, 400);
   }
-  pruneMissingFiles();
-  reconcileTrackOrigins();
 
-  const tracks = db
+  const rawTracks = db
     .prepare(`
       SELECT
         t.id,
@@ -189,6 +443,7 @@ app.on(['GET', 'POST'], '/api/library', async (c) => {
         t.artist_id,
         a.name AS artist_name,
         t.album,
+        t.album_artist,
         t.genre,
         t.release_year,
         t.track_number,
@@ -200,7 +455,18 @@ app.on(['GET', 'POST'], '/api/library', async (c) => {
         t.source_origin,
         t.is_liked,
         t.liked_at,
-        CASE WHEN t.file_path IS NOT NULL THEN 1 ELSE 0 END AS playable,
+        t.storage_provider,
+        CASE WHEN (t.file_path IS NOT NULL OR t.storage_key IS NOT NULL) THEN 1 ELSE 0 END AS playable,
+        CASE WHEN EXISTS (
+          SELECT 1 FROM device_local_tracks dlt WHERE dlt.file_hash = t.file_hash
+        ) OR (
+          t.file_path IS NOT NULL AND NOT EXISTS (SELECT 1 FROM device_local_tracks)
+        ) THEN 1 ELSE 0 END AS on_laptop,
+        (
+          SELECT lpq.status FROM laptop_pull_queue lpq
+          WHERE lpq.track_id = t.id AND lpq.status IN ('pending', 'downloading')
+          ORDER BY lpq.id DESC LIMIT 1
+        ) AS laptop_pull_status,
         CASE WHEN t.lyrics_synced IS NOT NULL OR t.lyrics_plain IS NOT NULL THEN 1 ELSE 0 END AS has_lyrics,
         COALESCE(SUM(ps.counted_as_play), 0) AS play_count,
         ROUND(COALESCE(SUM(ps.active_seconds), 0) / 60.0, 1) AS listened_minutes,
@@ -211,7 +477,32 @@ app.on(['GET', 'POST'], '/api/library', async (c) => {
       GROUP BY t.id
       ORDER BY t.created_at DESC, t.id DESC
     `)
-    .all();
+    .all() as Array<{
+    id: number;
+    artist_id: number;
+    artist_name: string;
+    album: string | null;
+    album_artist: string | null;
+    [key: string]: unknown;
+  }>;
+
+  const trackArtistMap = getTrackArtistMap();
+  const trackAlbumArtistMap = getTrackAlbumArtistMap();
+
+  const tracks = rawTracks.map((t) => {
+    const artistRefs = trackArtistMap.get(t.id);
+    const artistsList = artistRefs?.length ? artistRefs : [{ id: t.artist_id, name: t.artist_name }];
+    const albumArtistsList = trackAlbumArtistMap.get(t.id) || [];
+    return {
+      ...t,
+      artist_name: artistsList.map((r) => r.name).join(', '),
+      artists: artistsList,
+      album_artist: albumArtistsList.length
+        ? albumArtistsList.map((r) => r.name).join(', ')
+        : t.album_artist,
+      album_artists: albumArtistsList
+    };
+  });
 
   const artists = db
     .prepare(`
@@ -219,12 +510,14 @@ app.on(['GET', 'POST'], '/api/library', async (c) => {
         a.id,
         a.name,
         a.image_path,
-        COUNT(DISTINCT t.id) AS track_count,
+        COUNT(DISTINCT ta.track_id) AS track_count,
+        COUNT(DISTINCT CASE WHEN (t.file_path IS NOT NULL OR t.storage_key IS NOT NULL) THEN ta.track_id END) AS playable_track_count,
         COALESCE(SUM(ps.counted_as_play), 0) AS play_count,
         ROUND(COALESCE(SUM(ps.active_seconds), 0) / 60.0, 1) AS listened_minutes
       FROM artists a
-      LEFT JOIN tracks t ON t.artist_id = a.id
-      LEFT JOIN play_sessions ps ON ps.track_id = t.id
+      LEFT JOIN track_artists ta ON ta.artist_id = a.id
+      LEFT JOIN tracks t ON t.id = ta.track_id
+      LEFT JOIN play_sessions ps ON ps.track_id = ta.track_id
       GROUP BY a.id
       ORDER BY play_count DESC, a.name ASC
     `)
@@ -252,15 +545,204 @@ app.on(['GET', 'POST'], '/api/library', async (c) => {
   });
 
   const devices = db
-    .prepare('SELECT id, nickname, platform, last_synced_at FROM devices ORDER BY last_synced_at DESC')
+    .prepare(`
+      SELECT
+        id, nickname, platform, last_synced_at,
+        offline_track_count, offline_audio_bytes, offline_cover_bytes, offline_lyrics_count, storage_reported_at
+      FROM devices
+      ORDER BY last_synced_at DESC
+    `)
     .all();
+
+  const laptopConnectedRow = db
+    .prepare(`
+      SELECT COUNT(DISTINCT device_id) AS c
+      FROM device_local_tracks
+      WHERE updated_at >= datetime('now', '-10 minutes')
+    `)
+    .get() as { c: number };
+  const laptopConnected = laptopConnectedRow.c > 0;
 
   const countedReceiptIds = (db.prepare(`
     SELECT uuid FROM play_sessions
     WHERE counted_as_play = 1 AND uuid IN (SELECT value FROM json_each(?))
   `).all(JSON.stringify(receiptIds)) as Array<{ uuid: string }>).map(({ uuid }) => uuid);
   c.header('Cache-Control', 'no-store');
-  return c.json({ tracks, artists, playlists, devices, countedReceiptIds });
+  return c.json({ tracks, artists, playlists, devices, countedReceiptIds, laptopConnected });
+});
+
+// Hash-First Dedup Check (0 bytes uploaded for files already stored locally or in S3)
+app.post('/api/library/check-hashes', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { hashes?: unknown };
+  if (!Array.isArray(body.hashes)) {
+    return c.json({ ok: false, error: 'hashes array required' }, 400);
+  }
+  const cleanHashes = Array.from(
+    new Set(
+      body.hashes
+        .filter((h): h is string => typeof h === 'string' && h.trim().length >= 8)
+        .map((h) => h.trim().toLowerCase())
+    )
+  ).slice(0, 5000);
+
+  if (!cleanHashes.length) {
+    return c.json({ ok: true, existing: {} });
+  }
+
+  const rows = db
+    .prepare(`
+      SELECT file_hash, id
+      FROM tracks
+      WHERE file_hash IN (SELECT value FROM json_each(?))
+        AND (file_path IS NOT NULL OR storage_key IS NOT NULL)
+    `)
+    .all(JSON.stringify(cleanHashes)) as Array<{ file_hash: string; id: number }>;
+
+  const existing: Record<string, number> = {};
+  for (const r of rows) {
+    if (r.file_hash) existing[r.file_hash] = r.id;
+  }
+  return c.json({ ok: true, existing });
+});
+
+// Laptop Local Inventory Sync (drives "On Laptop" badges across all devices)
+app.post('/api/devices/local-inventory', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    device?: { id?: string; nickname?: string; platform?: string };
+    hashes?: Array<string | { hash?: string; path?: string }>;
+  };
+  const deviceId = body.device?.id?.trim();
+  if (!deviceId || !Array.isArray(body.hashes)) {
+    return c.json({ ok: false, error: 'device.id and hashes array required' }, 400);
+  }
+  ensureDevice(deviceId, body.device?.nickname || 'Laptop', body.device?.platform || 'Linux Laptop');
+
+  const entries: Array<{ hash: string; localPath: string | null }> = [];
+  const seen = new Set<string>();
+  for (const item of body.hashes) {
+    const rawHash = typeof item === 'string' ? item : item?.hash;
+    if (typeof rawHash !== 'string') continue;
+    const h = rawHash.trim().toLowerCase();
+    if (!h || seen.has(h)) continue;
+    seen.add(h);
+    entries.push({
+      hash: h,
+      localPath: typeof item === 'object' && item?.path ? String(item.path).slice(0, 300) : null
+    });
+  }
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('DELETE FROM device_local_tracks WHERE device_id = ?').run(deviceId);
+    const ins = db.prepare(`
+      INSERT INTO device_local_tracks (device_id, file_hash, local_path, updated_at)
+      VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+    `);
+    for (const e of entries) {
+      ins.run(deviceId, e.hash, e.localPath);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return c.json({ ok: true, count: entries.length });
+});
+
+// Remote "Save to Laptop" Pull Queue (downloads straight from ArvanCloud presigned URL -> 0 VPS egress!)
+app.post('/api/tracks/:id/save-to-laptop', (c) => {
+  const trackId = Number(c.req.param('id'));
+  const track = db
+    .prepare('SELECT id, file_path, storage_key FROM tracks WHERE id = ?')
+    .get(trackId) as { id: number; file_path: string | null; storage_key: string | null } | undefined;
+  if (!track || (!track.file_path && !track.storage_key)) {
+    return c.json({ ok: false, error: 'Track is not available to download.' }, 404);
+  }
+  const existing = db
+    .prepare("SELECT id, status FROM laptop_pull_queue WHERE track_id = ? AND status IN ('pending', 'downloading') LIMIT 1")
+    .get(trackId) as { id: number; status: string } | undefined;
+  if (existing) {
+    return c.json({ ok: true, queued: true, id: existing.id, status: existing.status });
+  }
+  const res = db
+    .prepare("INSERT INTO laptop_pull_queue (track_id, status) VALUES (?, 'pending')")
+    .run(trackId);
+  return c.json({ ok: true, queued: true, id: Number(res.lastInsertRowid), status: 'pending' });
+});
+
+app.get('/api/laptop/pull-queue', (c) => {
+  const settings = loadSettings();
+  const s3Ready = isS3Configured(settings);
+  const rows = db
+    .prepare(`
+      SELECT
+        lpq.id,
+        lpq.track_id,
+        t.title,
+        a.name AS artist_name,
+        t.file_hash,
+        t.file_size,
+        t.file_path,
+        t.storage_provider,
+        t.storage_key
+      FROM laptop_pull_queue lpq
+      JOIN tracks t ON t.id = lpq.track_id
+      JOIN artists a ON a.id = t.artist_id
+      WHERE lpq.status = 'pending'
+      ORDER BY lpq.id ASC
+      LIMIT 50
+    `)
+    .all() as Array<{
+    id: number;
+    track_id: number;
+    title: string;
+    artist_name: string;
+    file_hash: string | null;
+    file_size: number;
+    file_path: string | null;
+    storage_provider: string | null;
+    storage_key: string | null;
+  }>;
+
+  const items = rows.map((r) => {
+    const ext =
+      path.extname(r.storage_key || r.file_path || '').toLowerCase() || '.mp3';
+    const downloadUrl =
+      s3Ready && r.storage_provider === 's3' && r.storage_key
+        ? createPresignedGetUrl(settings, r.storage_key, 3600)
+        : `/api/stream/${r.track_id}`;
+    return {
+      id: r.id,
+      trackId: r.track_id,
+      title: r.title,
+      artist: r.artist_name,
+      fileHash: r.file_hash,
+      fileSize: r.file_size || 0,
+      ext,
+      downloadUrl
+    };
+  });
+
+  c.header('Cache-Control', 'no-store');
+  return c.json({ ok: true, items });
+});
+
+app.post('/api/laptop/pull-queue/:id/status', async (c) => {
+  const id = Number(c.req.param('id'));
+  const body = (await c.req.json().catch(() => ({}))) as {
+    status?: 'downloading' | 'done' | 'failed';
+    error?: string;
+  };
+  if (!body.status || !['downloading', 'done', 'failed'].includes(body.status)) {
+    return c.json({ ok: false, error: 'Invalid status' }, 400);
+  }
+  db.prepare(`
+    UPDATE laptop_pull_queue
+    SET status = ?, error = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(body.status, body.error ? String(body.error).slice(0, 300) : null, id);
+  return c.json({ ok: true });
 });
 
 app.post('/api/library/rescan', async (c) => {
@@ -268,7 +750,50 @@ app.post('/api/library/rescan', async (c) => {
   return c.json({ ok: true, ...result });
 });
 
-// Direct Local Wi-Fi File Upload (100% offline/filter-proof fallback to Telegram)
+async function streamFileToDiskWithHash(
+  file: File,
+  destPath: string
+): Promise<{ hash: string; size: number }> {
+  const hash = crypto.createHash('sha256');
+  const out = fs.createWriteStream(destPath);
+  let size = 0;
+  const reader = file.stream().getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      hash.update(value);
+      size += value.byteLength;
+      if (!out.write(value)) {
+        await new Promise<void>((resolve, reject) => {
+          const onDrain = () => {
+            out.off('error', onErr);
+            resolve();
+          };
+          const onErr = (err: Error) => {
+            out.off('drain', onDrain);
+            reject(err);
+          };
+          out.once('drain', onDrain);
+          out.once('error', onErr);
+        });
+      }
+    }
+    await new Promise<void>((resolve, reject) => {
+      out.end((err?: Error | null) => (err ? reject(err) : resolve()));
+    });
+    return { hash: hash.digest('hex'), size };
+  } catch (err) {
+    out.destroy();
+    fs.rmSync(destPath, { force: true });
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+// Low-RAM Streaming Upload (single-pass SHA-256 -> ~64 KB RAM per file, auto-offloads to S3 if enabled)
 app.post('/api/library/upload', async (c) => {
   const body = await c.req.parseBody({ all: true });
   const rawFiles = body['files'] ?? body['file'];
@@ -283,18 +808,40 @@ app.post('/api/library/upload', async (c) => {
   }
 
   const settings = loadSettings();
-  const uploadDir = path.join(settings.musicDir, 'Uploads');
+  const useS3Staging = isS3Configured(settings) && settings.s3DeleteLocalAfterUpload;
+  const uploadDir = useS3Staging ? STAGING_DIR : path.join(settings.musicDir, 'Uploads');
   fs.mkdirSync(uploadDir, { recursive: true });
 
   const indexedIds: number[] = [];
   for (const file of fileList) {
     const safeName = file.name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
     if (!isAudioFile(safeName)) continue;
-    const dest = path.join(uploadDir, safeName);
-    const buf = Buffer.from(await file.arrayBuffer());
-    fs.writeFileSync(dest, buf);
-    const id = await indexAudioFile(dest, 'upload');
-    if (id) indexedIds.push(id);
+
+    const tmpPath = path.join(uploadDir, `.upload-${crypto.randomUUID()}.part`);
+    const { hash } = await streamFileToDiskWithHash(file, tmpPath);
+
+    const existingByHash = db
+      .prepare('SELECT id, file_path, storage_key FROM tracks WHERE file_hash = ? LIMIT 1')
+      .get(hash) as { id: number; file_path: string | null; storage_key: string | null } | undefined;
+
+    if (
+      existingByHash &&
+      (existingByHash.storage_key || (existingByHash.file_path && fs.existsSync(existingByHash.file_path)))
+    ) {
+      fs.rmSync(tmpPath, { force: true });
+      indexedIds.push(existingByHash.id);
+      continue;
+    }
+
+    const dest = resolveUniqueFilePath(uploadDir, safeName);
+    try {
+      fs.renameSync(tmpPath, dest);
+      const id = await indexAudioFile(dest, 'upload', { allowS3Offload: isS3Configured(settings) });
+      if (id) indexedIds.push(id);
+    } catch (err) {
+      fs.rmSync(tmpPath, { force: true });
+      throw err;
+    }
   }
 
   return c.json({ ok: true, uploaded: indexedIds.length, trackIds: indexedIds });
@@ -306,6 +853,9 @@ app.patch('/api/tracks/:id', async (c) => {
   const body = (await c.req.json()) as {
     title?: string;
     artistName?: string;
+    artistNames?: string[];
+    albumArtist?: string | null;
+    albumArtistNames?: string[] | null;
     album?: string | null;
     genre?: string | null;
     releaseYear?: number | null;
@@ -326,28 +876,128 @@ app.patch('/api/tracks/:id', async (c) => {
   if (!existing) return c.json({ ok: false, error: 'Track not found' }, 404);
 
   const nextTitle = body.title?.trim() || existing.title;
-  const nextArtistId = body.artistName?.trim()
-    ? findOrCreateArtist(body.artistName.trim())
-    : existing.artist_id;
   const nextAlbum = body.album !== undefined ? body.album?.trim() || null : existing.album;
   const nextGenre = body.genre !== undefined ? body.genre?.trim() || null : existing.genre;
   const nextYear =
     body.releaseYear !== undefined ? (body.releaseYear ? Number(body.releaseYear) : null) : existing.release_year;
 
-  db.prepare(`
-    UPDATE tracks
-    SET title = ?, normalized_title = ?, artist_id = ?, album = ?, genre = ?, release_year = ?
-    WHERE id = ?
-  `).run(nextTitle, normalizeKey(nextTitle) || nextTitle.toLowerCase(), nextArtistId, nextAlbum, nextGenre, nextYear, trackId);
+  let nextArtistId = existing.artist_id;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`
+      UPDATE tracks
+      SET title = ?, normalized_title = ?, album = ?, genre = ?, release_year = ?
+      WHERE id = ?
+    `).run(nextTitle, normalizeKey(nextTitle) || nextTitle.toLowerCase(), nextAlbum, nextGenre, nextYear, trackId);
 
-  // Clean up empty orphan artists (e.g. if Unknown Artist now has 0 tracks)
-  if (nextArtistId !== existing.artist_id) {
-    db.prepare('DELETE FROM artists WHERE id = ? AND id NOT IN (SELECT DISTINCT artist_id FROM tracks)').run(
-      existing.artist_id
-    );
+    if (Array.isArray(body.artistNames) && body.artistNames.some((n) => n?.trim())) {
+      const ids = resolveArtistIds(body.artistNames.filter((n) => n?.trim()), false);
+      setTrackArtists(trackId, ids);
+      nextArtistId = ids[0];
+    } else if (body.artistName?.trim()) {
+      const ids = resolveArtistIds(body.artistName.trim(), true);
+      setTrackArtists(trackId, ids);
+      nextArtistId = ids[0];
+    }
+
+    if (body.albumArtistNames !== undefined) {
+      const cleaned = Array.isArray(body.albumArtistNames)
+        ? body.albumArtistNames.map((n) => n?.trim()).filter((n): n is string => Boolean(n))
+        : [];
+      setTrackAlbumArtists(trackId, cleaned.length ? resolveArtistIds(cleaned, false) : []);
+    } else if (body.albumArtist !== undefined) {
+      const trimmed = body.albumArtist?.trim() || '';
+      setTrackAlbumArtists(trackId, trimmed ? resolveArtistIds(trimmed, true) : []);
+    }
+
+    cleanupOrphanArtists();
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
   }
 
   return c.json({ ok: true, artistId: nextArtistId });
+});
+
+// Bulk Edit Album (change album name, album artist(s), year, and optionally track artists)
+app.patch('/api/albums', async (c) => {
+  const body = (await c.req.json()) as {
+    trackIds?: number[];
+    album?: string;
+    albumArtistNames?: string[];
+    albumArtist?: string;
+    releaseYear?: number | null;
+    updateTrackArtists?: boolean;
+  };
+
+  if (!Array.isArray(body.trackIds) || !body.trackIds.length) {
+    return c.json({ ok: false, error: 'trackIds array required' }, 400);
+  }
+  const uniqueIds = Array.from(
+    new Set(body.trackIds.filter((id) => Number.isInteger(id) && id > 0))
+  );
+  if (!uniqueIds.length) {
+    return c.json({ ok: false, error: 'No valid trackIds provided' }, 400);
+  }
+
+  let albumArtistIds: number[] | null = null;
+  if (Array.isArray(body.albumArtistNames)) {
+    const cleaned = body.albumArtistNames.map((n) => n?.trim()).filter((n): n is string => Boolean(n));
+    if (cleaned.length) {
+      albumArtistIds = resolveArtistIds(cleaned, false);
+    } else {
+      return c.json({ ok: false, error: 'At least one album artist is required.' }, 400);
+    }
+  } else if (typeof body.albumArtist === 'string') {
+    const trimmed = body.albumArtist.trim();
+    if (trimmed) {
+      albumArtistIds = resolveArtistIds(trimmed, true);
+    } else {
+      return c.json({ ok: false, error: 'At least one album artist is required.' }, 400);
+    }
+  }
+
+  const nextAlbum = body.album !== undefined ? body.album.trim() || null : undefined;
+  const nextYear =
+    body.releaseYear !== undefined
+      ? (body.releaseYear ? Number(body.releaseYear) : null)
+      : undefined;
+
+  let updated = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const checkTrack = db.prepare('SELECT id FROM tracks WHERE id = ?');
+    for (const tid of uniqueIds) {
+      if (!checkTrack.get(tid)) continue;
+      if (nextAlbum !== undefined && nextYear !== undefined) {
+        db.prepare('UPDATE tracks SET album = ?, release_year = ? WHERE id = ?').run(
+          nextAlbum,
+          nextYear,
+          tid
+        );
+      } else if (nextAlbum !== undefined) {
+        db.prepare('UPDATE tracks SET album = ? WHERE id = ?').run(nextAlbum, tid);
+      } else if (nextYear !== undefined) {
+        db.prepare('UPDATE tracks SET release_year = ? WHERE id = ?').run(nextYear, tid);
+      }
+
+      if (albumArtistIds) {
+        setTrackAlbumArtists(tid, albumArtistIds);
+        if (body.updateTrackArtists === true) {
+          setTrackArtists(tid, albumArtistIds);
+        }
+      }
+      updated++;
+    }
+    cleanupOrphanArtists();
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return c.json({ ok: true, updated });
 });
 
 // Liked / Favorite Songs (single toggle + offline batch sync)
@@ -531,6 +1181,7 @@ app.patch('/api/artists/:id', async (c) => {
     norm,
     artistId
   );
+  refreshTrackAlbumArtistCache();
   return c.json({ ok: true });
 });
 
@@ -546,10 +1197,16 @@ app.post('/api/artists/:id/cover/auto', async (c) => {
     return c.json({ ok: true, image_path: fetched, source: 'online' });
   }
 
-  // Fallback to one of the artist's own track covers
+  // Fallback to one of the artist's own (or collab) track covers
   const trackCover = db
-    .prepare('SELECT cover_path FROM tracks WHERE artist_id = ? AND cover_path IS NOT NULL LIMIT 1')
-    .get(artistId) as { cover_path: string } | undefined;
+    .prepare(`
+      SELECT t.cover_path
+      FROM tracks t
+      LEFT JOIN track_artists ta ON ta.track_id = t.id
+      WHERE (t.artist_id = ? OR ta.artist_id = ?) AND t.cover_path IS NOT NULL
+      LIMIT 1
+    `)
+    .get(artistId, artistId) as { cover_path: string } | undefined;
   if (trackCover?.cover_path) {
     db.prepare('UPDATE artists SET image_path = ? WHERE id = ?').run(trackCover.cover_path, artistId);
     return c.json({ ok: true, image_path: trackCover.cover_path, source: 'track' });
@@ -588,16 +1245,35 @@ app.post('/api/artists/:id/cover', async (c) => {
   return c.json({ ok: true, image_path: filename });
 });
 
-app.delete('/api/tracks/:id', (c) => {
+app.delete('/api/tracks/:id', async (c) => {
   const trackId = Number(c.req.param('id'));
   const deleteFile = c.req.query('deleteFile') === '1';
   const existing = db
-    .prepare('SELECT id, file_path FROM tracks WHERE id = ?')
-    .get(trackId) as { id: number; file_path: string | null } | undefined;
+    .prepare('SELECT id, file_path, storage_key FROM tracks WHERE id = ?')
+    .get(trackId) as { id: number; file_path: string | null; storage_key: string | null } | undefined;
   if (!existing) return c.json({ ok: false, error: 'Track not found' }, 404);
 
-  db.prepare('DELETE FROM tracks WHERE id = ?').run(trackId);
-  db.prepare('DELETE FROM artists WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks)').run();
+  const { c: sessionCount } = db
+    .prepare('SELECT COUNT(*) AS c FROM play_sessions WHERE track_id = ?')
+    .get(trackId) as { c: number };
+  const preserveHistory = sessionCount > 0 && (existing.file_path !== null || existing.storage_key !== null);
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (preserveHistory) {
+      db.prepare('DELETE FROM playlist_tracks WHERE track_id = ?').run(trackId);
+      db.prepare(
+        "UPDATE tracks SET file_path = NULL, storage_key = NULL, storage_provider = 'local', storage_mime = NULL, file_size = 0, is_liked = 0, liked_at = NULL WHERE id = ?"
+      ).run(trackId);
+    } else {
+      db.prepare('DELETE FROM tracks WHERE id = ?').run(trackId);
+      cleanupOrphanArtists();
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 
   let deletedFile = false;
   if (deleteFile && existing.file_path) {
@@ -610,7 +1286,11 @@ app.delete('/api/tracks/:id', (c) => {
       console.warn(`[tracks] Could not unlink ${existing.file_path}:`, err);
     }
   }
-  return c.json({ ok: true, deletedFile });
+  if (deleteFile && existing.storage_key) {
+    const s3Removed = await deleteS3ObjectIfUnreferenced(existing.storage_key);
+    if (s3Removed) deletedFile = true;
+  }
+  return c.json({ ok: true, deletedFile, preservedHistory: preserveHistory });
 });
 
 function qualityScore(audioQuality: string | null, fileSize: number): number {
@@ -629,8 +1309,8 @@ function qualityScore(audioQuality: string | null, fileSize: number): number {
 }
 
 // Duplicates Cartable: find playable tracks sharing the same normalized title
-app.get('/api/duplicates', (c) => {
-  pruneMissingFiles();
+app.get('/api/duplicates', async (c) => {
+  await pruneMissingFilesAsync();
   const rows = db
     .prepare(`
       SELECT
@@ -645,11 +1325,12 @@ app.get('/api/duplicates', (c) => {
         t.file_size,
         t.duration_sec,
         t.file_path,
+        t.storage_key,
         COALESCE(SUM(ps.counted_as_play), 0) AS play_count
       FROM tracks t
       JOIN artists a ON a.id = t.artist_id
       LEFT JOIN play_sessions ps ON ps.track_id = t.id
-      WHERE t.file_path IS NOT NULL
+      WHERE (t.file_path IS NOT NULL OR t.storage_key IS NOT NULL)
       GROUP BY t.id
       ORDER BY t.normalized_title ASC, t.file_size DESC
     `)
@@ -664,7 +1345,8 @@ app.get('/api/duplicates', (c) => {
     audio_quality: string | null;
     file_size: number;
     duration_sec: number;
-    file_path: string;
+    file_path: string | null;
+    storage_key: string | null;
     play_count: number;
   }>;
 
@@ -695,7 +1377,11 @@ app.get('/api/duplicates', (c) => {
         audio_quality: t.audio_quality,
         file_size: t.file_size,
         duration_sec: t.duration_sec,
-        file_name: path.basename(t.file_path),
+        file_name: t.file_path
+          ? path.basename(t.file_path)
+          : t.storage_key
+            ? `s3://${t.storage_key}`
+            : 'audio',
         play_count: t.play_count
       }))
     });
@@ -716,11 +1402,12 @@ app.post('/api/duplicates/resolve', async (c) => {
   }
 
   const keepRow = db
-    .prepare('SELECT id, file_path, cover_path, lyrics_plain, lyrics_synced, lyrics_source FROM tracks WHERE id = ?')
+    .prepare('SELECT id, file_path, storage_key, cover_path, lyrics_plain, lyrics_synced, lyrics_source FROM tracks WHERE id = ?')
     .get(keepTrackId) as
     | {
         id: number;
         file_path: string | null;
+        storage_key: string | null;
         cover_path: string | null;
         lyrics_plain: string | null;
         lyrics_synced: string | null;
@@ -731,16 +1418,18 @@ app.post('/api/duplicates/resolve', async (c) => {
 
   const uniqueDeletes = Array.from(new Set(deleteTrackIds.filter((id) => id !== keepTrackId)));
   const filesToUnlink: string[] = [];
+  const s3KeysToDelete: string[] = [];
 
   db.exec('BEGIN IMMEDIATE');
   try {
     for (const delId of uniqueDeletes) {
       const delRow = db
-        .prepare('SELECT id, file_path, cover_path, lyrics_plain, lyrics_synced, lyrics_source FROM tracks WHERE id = ?')
+        .prepare('SELECT id, file_path, storage_key, cover_path, lyrics_plain, lyrics_synced, lyrics_source FROM tracks WHERE id = ?')
         .get(delId) as
         | {
             id: number;
             file_path: string | null;
+            storage_key: string | null;
             cover_path: string | null;
             lyrics_plain: string | null;
             lyrics_synced: string | null;
@@ -774,11 +1463,14 @@ app.post('/api/duplicates/resolve', async (c) => {
       if (delRow.file_path && delRow.file_path !== keepRow.file_path) {
         filesToUnlink.push(delRow.file_path);
       }
+      if (delRow.storage_key && delRow.storage_key !== keepRow.storage_key) {
+        s3KeysToDelete.push(delRow.storage_key);
+      }
 
       db.prepare('DELETE FROM tracks WHERE id = ?').run(delId);
     }
 
-    db.prepare('DELETE FROM artists WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks)').run();
+    cleanupOrphanArtists();
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -794,6 +1486,11 @@ app.post('/api/duplicates/resolve', async (c) => {
       }
     } catch (err) {
       console.warn(`[duplicates] Could not unlink ${fp}:`, err);
+    }
+  }
+  for (const key of s3KeysToDelete) {
+    if (await deleteS3ObjectIfUnreferenced(key)) {
+      deletedFiles++;
     }
   }
 
@@ -831,11 +1528,24 @@ app.post('/api/artists/merge', async (c) => {
       targetArtistId,
       sourceArtistId
     );
+    db.prepare(`
+      INSERT OR IGNORE INTO track_artists (track_id, artist_id, position)
+      SELECT track_id, ?, position FROM track_artists WHERE artist_id = ?
+    `).run(targetArtistId, sourceArtistId);
+    db.prepare('DELETE FROM track_artists WHERE artist_id = ?').run(sourceArtistId);
+
+    db.prepare(`
+      INSERT OR IGNORE INTO track_album_artists (track_id, artist_id, position)
+      SELECT track_id, ?, position FROM track_album_artists WHERE artist_id = ?
+    `).run(targetArtistId, sourceArtistId);
+    db.prepare('DELETE FROM track_album_artists WHERE artist_id = ?').run(sourceArtistId);
+
     db.prepare('UPDATE artists SET aliases_json = ? WHERE id = ?').run(
       JSON.stringify(Array.from(mergedAliases)),
       targetArtistId
     );
     db.prepare('DELETE FROM artists WHERE id = ?').run(sourceArtistId);
+    refreshTrackAlbumArtistCache();
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -865,22 +1575,11 @@ app.get('/api/covers/:filename', (c) => {
   });
 });
 
-// RFC 7233 Byte-Range Audio Streaming (Required by iOS Safari <audio> & Offline Caching)
-app.get('/api/stream/:id', (c) => {
-  const trackId = Number(c.req.param('id'));
-  const row = db
-    .prepare('SELECT file_path FROM tracks WHERE id = ?')
-    .get(trackId) as { file_path: string | null } | undefined;
-
-  if (!row?.file_path || !fs.existsSync(row.file_path)) {
-    return c.json({ ok: false, error: 'Audio file not on disk' }, 404);
-  }
-
-  const stat = fs.statSync(row.file_path);
+function serveLocalAudioRange(filePath: string, range: string | undefined, mimeOverride?: string): Response {
+  const stat = fs.statSync(filePath);
   const total = stat.size;
-  const ext = path.extname(row.file_path).toLowerCase();
-  const mime = MIME_BY_EXT[ext] || 'audio/mpeg';
-  const range = c.req.header('range');
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = mimeOverride || MIME_BY_EXT[ext] || 'audio/mpeg';
 
   if (range) {
     const match = range.match(/bytes=(\d*)-(\d*)/);
@@ -901,7 +1600,7 @@ app.get('/api/stream/:id', (c) => {
     }
 
     const chunkSize = end - start + 1;
-    const stream = fs.createReadStream(row.file_path, { start, end });
+    const stream = fs.createReadStream(filePath, { start, end });
     return new Response(Readable.toWeb(stream) as ReadableStream, {
       status: 206,
       headers: {
@@ -909,23 +1608,105 @@ app.get('/api/stream/:id', (c) => {
         'Accept-Ranges': 'bytes',
         'Content-Length': String(chunkSize),
         'Content-Type': mime,
-        'Access-Control-Allow-Origin': '*',
         'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges'
       }
     });
   }
 
-  const stream = fs.createReadStream(row.file_path);
+  const stream = fs.createReadStream(filePath);
   return new Response(Readable.toWeb(stream) as ReadableStream, {
     status: 200,
     headers: {
       'Accept-Ranges': 'bytes',
       'Content-Length': String(total),
       'Content-Type': mime,
-      'Access-Control-Allow-Origin': '*',
       'Access-Control-Expose-Headers': 'Content-Range, Content-Length, Accept-Ranges'
     }
   });
+}
+
+// RFC 7233 Byte-Range Audio Streaming (Local Disk + S3 Redirect or VPS Proxy w/ LRU Cache)
+app.get('/api/stream/:id', async (c) => {
+  const trackId = Number(c.req.param('id'));
+  const row = db
+    .prepare('SELECT file_path, storage_provider, storage_key, storage_mime, file_size FROM tracks WHERE id = ?')
+    .get(trackId) as
+    | {
+        file_path: string | null;
+        storage_provider: string | null;
+        storage_key: string | null;
+        storage_mime: string | null;
+        file_size: number;
+      }
+    | undefined;
+
+  if (!row) {
+    return c.json({ ok: false, error: 'Track not found' }, 404);
+  }
+
+  const range = c.req.header('range');
+
+  // 1. Local file on disk
+  if (row.file_path && fs.existsSync(row.file_path)) {
+    return serveLocalAudioRange(row.file_path, range, row.storage_mime || undefined);
+  }
+
+  // 2. S3-backed track (ArvanCloud / Parspack / R2 / generic S3)
+  if (row.storage_provider === 's3' && row.storage_key) {
+    const settings = loadSettings();
+    if (!isS3Configured(settings)) {
+      return c.json({ ok: false, error: 'S3 storage is not configured for this track.' }, 503);
+    }
+
+    const useProxy = settings.s3StreamMode === 'proxy' || c.req.query('proxy') === '1';
+
+    if (!useProxy) {
+      const signedUrl = createPresignedGetUrl(settings, row.storage_key, 3600);
+      return new Response(null, {
+        status: 302,
+        headers: {
+          Location: signedUrl,
+          'Cache-Control': 'private, no-store'
+        }
+      });
+    }
+
+    // Proxy mode: check bounded local LRU cache first
+    const cachedPath = getCachedAudioPath(row.storage_key);
+    if (cachedPath) {
+      return serveLocalAudioRange(cachedPath, range, row.storage_mime || undefined);
+    }
+
+    try {
+      const s3Res = await s3GetObjectResponse(row.storage_key, range);
+      if (!s3Res.ok && s3Res.status !== 206) {
+        return c.json({ ok: false, error: `S3 stream failed (${s3Res.status})` }, 502);
+      }
+      const headers = new Headers();
+      headers.set('Accept-Ranges', 'bytes');
+      headers.set(
+        'Content-Type',
+        s3Res.headers.get('content-type') || row.storage_mime || 'audio/mpeg'
+      );
+      const cl = s3Res.headers.get('content-length');
+      if (cl) headers.set('Content-Length', cl);
+      const cr = s3Res.headers.get('content-range');
+      if (cr) headers.set('Content-Range', cr);
+      headers.set('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges');
+
+      // Warm bounded local LRU cache in the background for instant replay & seeking
+      void warmStreamCacheInBackground(row.storage_key);
+
+      return new Response(s3Res.body, {
+        status: s3Res.status,
+        headers
+      });
+    } catch (err) {
+      return c.json({ ok: false, error: `S3 proxy error: ${(err as Error).message}` }, 502);
+    }
+  }
+
+  return c.json({ ok: false, error: 'Audio file not available' }, 404);
 });
 
 // Idempotent Offline & Online Play Session Batch Sync (~50 bytes per receipt!)
@@ -1005,6 +1786,34 @@ app.post('/api/sessions/sync', async (c) => {
   return c.json({ ok: true, accepted, missingReceiptIds });
 });
 
+// Delete all listening sessions for a specific playerApp (clean up non-music apps)
+app.delete('/api/sessions/by-app', (c) => {
+  const playerApp = (c.req.query('playerApp') || '').trim();
+  if (!playerApp) return c.json({ ok: false, error: 'playerApp query param required' }, 400);
+  let deleted = 0;
+  let removedTracks = 0;
+  let removedArtists = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db.prepare('DELETE FROM play_sessions WHERE player_app = ?').run(playerApp);
+    deleted = Number(res.changes || 0);
+    const trRes = db.prepare(`
+      DELETE FROM tracks
+      WHERE source_origin = 'mpris'
+        AND file_path IS NULL
+        AND storage_key IS NULL
+        AND id NOT IN (SELECT DISTINCT track_id FROM play_sessions)
+    `).run();
+    removedTracks = Number(trRes.changes || 0);
+    removedArtists = cleanupOrphanArtists();
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return c.json({ ok: true, deleted, removedTracks, removedArtists });
+});
+
 // Delete a single listening session (clean up accidental plays or mismatched MPRIS logs)
 app.delete('/api/sessions/:uuid', (c) => {
   const uuid = c.req.param('uuid');
@@ -1014,6 +1823,37 @@ app.delete('/api/sessions/:uuid', (c) => {
     return c.json({ ok: false, error: 'Session not found' }, 404);
   }
   return c.json({ ok: true, deleted: res.changes });
+});
+
+// MPRIS live config & observed players registry
+const seenMprisPlayers = new Map<string, { key: string; label: string; lastSeenAt: number }>();
+
+app.get('/api/mpris/config', (c) => {
+  const settings = loadSettings();
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    allowedPlayers: settings.mprisAllowedPlayers,
+    ignoreUnknownArtist: settings.mprisIgnoreUnknownArtist,
+    ignoreVideoFiles: settings.mprisIgnoreVideoFiles,
+    knownPlayers: KNOWN_MPRIS_PLAYERS,
+    seenPlayers: Array.from(seenMprisPlayers.values()).sort((a, b) => a.label.localeCompare(b.label))
+  });
+});
+
+app.post('/api/mpris/seen', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    players?: Array<{ key: string; label: string }>;
+  };
+  const now = Date.now();
+  if (Array.isArray(body.players)) {
+    for (const p of body.players) {
+      if (!p?.key) continue;
+      const key = normalizePlayerKey(p.key);
+      if (key === 'mpris-anonymous' || key === 'unknown') continue;
+      seenMprisPlayers.set(key, { key, label: p.label || key, lastSeenAt: now });
+    }
+  }
+  return c.json({ ok: true });
 });
 
 // Live Linux MPRIS Now-Playing Handoff State (in-memory, auto-expires after 15s)
@@ -1052,6 +1892,23 @@ app.post('/api/mpris/now-playing', async (c) => {
     return c.json({ ok: true });
   }
 
+  const settings = loadSettings();
+  const filter = shouldTrackMprisPlayback({
+    playerRaw: body.playerApp,
+    artist: body.artist || '',
+    title: body.title,
+    fileUrl: body.fileUrl,
+    config: {
+      allowedPlayers: settings.mprisAllowedPlayers,
+      ignoreUnknownArtist: settings.mprisIgnoreUnknownArtist,
+      ignoreVideoFiles: settings.mprisIgnoreVideoFiles
+    }
+  });
+  if (!filter.allowed) {
+    liveNowPlaying.delete(key);
+    return c.json({ ok: true, ignored: true, reason: filter.reason });
+  }
+
   const trackId = matchOrCreateMprisTrack(
     body.artist || 'Unknown Artist',
     body.title,
@@ -1060,13 +1917,13 @@ app.post('/api/mpris/now-playing', async (c) => {
   );
   const row = db
     .prepare(`
-      SELECT t.id, t.title, a.name AS artist_name, t.cover_path, t.file_path
+      SELECT t.id, t.title, a.name AS artist_name, t.cover_path, t.file_path, t.storage_key
       FROM tracks t
       JOIN artists a ON a.id = t.artist_id
       WHERE t.id = ?
     `)
     .get(trackId) as
-    | { id: number; title: string; artist_name: string; cover_path: string | null; file_path: string | null }
+    | { id: number; title: string; artist_name: string; cover_path: string | null; file_path: string | null; storage_key: string | null }
     | undefined;
 
   liveNowPlaying.set(key, {
@@ -1078,7 +1935,7 @@ app.post('/api/mpris/now-playing', async (c) => {
     title: row?.title || body.title,
     artist: row?.artist_name || body.artist || 'Unknown Artist',
     coverPath: row?.cover_path ?? null,
-    playable: Boolean(row?.file_path),
+    playable: Boolean(row?.file_path || row?.storage_key),
     positionSec: Math.max(0, Math.round(body.positionSec || 0)),
     durationSec: Math.max(0, Math.round(body.durationSec || 0)),
     updatedAt: Date.now()
@@ -1122,8 +1979,24 @@ app.post('/api/mpris/session', async (c) => {
     return c.json({ ok: false }, 400);
   }
 
-  ensureDevice(body.device.id, body.device.nickname, body.device.platform || 'Linux');
   const s = body.session;
+  const settings = loadSettings();
+  const filter = shouldTrackMprisPlayback({
+    playerRaw: s.playerApp || '',
+    artist: s.artist || '',
+    title: s.title || '',
+    fileUrl: s.fileUrl,
+    config: {
+      allowedPlayers: settings.mprisAllowedPlayers,
+      ignoreUnknownArtist: settings.mprisIgnoreUnknownArtist,
+      ignoreVideoFiles: settings.mprisIgnoreVideoFiles
+    }
+  });
+  if (!filter.allowed) {
+    return c.json({ ok: true, ignored: true, reason: filter.reason });
+  }
+
+  ensureDevice(body.device.id, body.device.nickname, body.device.platform || 'Linux');
   const trackId = matchOrCreateMprisTrack(s.artist, s.title, s.durationSec || 0, s.fileUrl);
   const secs = Math.min(Math.round(s.activeSeconds * 10) / 10, 7200);
   const counted = secs >= 30 ? 1 : 0;
@@ -1483,10 +2356,247 @@ app.post('/api/playlists/:id/cover', async (c) => {
   return c.json({ ok: true, cover_path: filename });
 });
 
-// Settings & Proxy-Aware Telegram Bot Hot-Reload
-app.get('/api/settings', (c) => {
+// Cross-Device Storage Reporting & Overview
+app.post('/api/devices/storage', async (c) => {
+  const body = (await c.req.json()) as {
+    device?: { id: string; nickname: string; platform: string };
+    storage?: {
+      audioCount: number;
+      audioBytes: number;
+      coverBytes: number;
+      lyricsCount: number;
+    };
+  };
+  if (!body.device?.id || !body.storage) {
+    return c.json({ ok: false, error: 'device and storage required' }, 400);
+  }
+  updateDeviceStorage(
+    body.device.id,
+    body.device.nickname || 'My Device',
+    body.device.platform || 'Web',
+    body.storage
+  );
+  return c.json({ ok: true });
+});
+
+app.get('/api/storage/overview', (c) => {
+  const settings = loadSettings();
+  const rows = db
+    .prepare(
+      'SELECT file_path, storage_provider, storage_key, file_size, audio_quality FROM tracks WHERE (file_path IS NOT NULL OR storage_key IS NOT NULL)'
+    )
+    .all() as Array<{
+    file_path: string | null;
+    storage_provider: string | null;
+    storage_key: string | null;
+    file_size: number;
+    audio_quality: string | null;
+  }>;
+
+  let totalAudioBytes = 0;
+  let localCount = 0;
+  let localAudioBytes = 0;
+  let s3Count = 0;
+  let s3AudioBytes = 0;
+  const formatMap = new Map<string, { quality: string; count: number; bytes: number }>();
+  for (const r of rows) {
+    let sz = r.file_size || 0;
+    const hasLocal = Boolean(r.file_path && fs.existsSync(r.file_path));
+    if (hasLocal && r.file_path) {
+      try {
+        sz = fs.statSync(r.file_path).size;
+      } catch {
+        // keep db file_size fallback
+      }
+    }
+    if (r.storage_provider === 's3' && r.storage_key) {
+      s3Count++;
+      s3AudioBytes += sz;
+    } else if (hasLocal || r.file_path) {
+      localCount++;
+      localAudioBytes += sz;
+    }
+    totalAudioBytes += sz;
+    const extHint = r.file_path
+      ? path.extname(r.file_path)
+      : r.storage_key
+        ? path.extname(r.storage_key)
+        : '';
+    const q = (r.audio_quality || '').trim() || extHint.replace('.', '').toUpperCase() || 'AUDIO';
+    const cur = formatMap.get(q) || { quality: q, count: 0, bytes: 0 };
+    cur.count++;
+    cur.bytes += sz;
+    formatMap.set(q, cur);
+  }
+
+  let coverCount = 0;
+  let coverBytes = 0;
+  try {
+    if (fs.existsSync(COVERS_DIR)) {
+      for (const f of fs.readdirSync(COVERS_DIR)) {
+        try {
+          const st = fs.statSync(path.join(COVERS_DIR, f));
+          if (st.isFile()) {
+            coverCount++;
+            coverBytes += st.size;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  let dbBytes = 0;
+  for (const candidate of [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`]) {
+    try {
+      if (fs.existsSync(candidate)) dbBytes += fs.statSync(candidate).size;
+    } catch {
+      // ignore
+    }
+  }
+
+  const cacheStats = getStreamCacheStats();
+  const formats = Array.from(formatMap.values()).sort((a, b) => b.bytes - a.bytes);
+  const devices = db
+    .prepare(`
+      SELECT
+        id, nickname, platform, last_synced_at,
+        offline_track_count, offline_audio_bytes, offline_cover_bytes, offline_lyrics_count, storage_reported_at
+      FROM devices
+      ORDER BY storage_reported_at DESC, last_synced_at DESC
+    `)
+    .all();
+
+  c.header('Cache-Control', 'no-store');
   return c.json({
-    settings: loadSettings(),
+    ok: true,
+    server: {
+      hostname: os.hostname(),
+      musicDir: settings.musicDir,
+      playableCount: rows.length,
+      totalAudioBytes,
+      localCount,
+      localAudioBytes,
+      s3Count,
+      s3AudioBytes,
+      proxyCacheCount: cacheStats.count,
+      proxyCacheBytes: cacheStats.bytes,
+      s3Enabled: isS3Configured(settings),
+      s3Bucket: settings.s3Bucket || '',
+      s3Endpoint: settings.s3Endpoint || '',
+      s3StreamMode: settings.s3StreamMode || 'redirect',
+      s3LastBackupAt: settings.s3LastBackupAt || '',
+      coverCount,
+      coverBytes,
+      dbBytes,
+      totalVaultBytes: totalAudioBytes + coverBytes + dbBytes,
+      formats
+    },
+    devices
+  });
+});
+
+// S3 Cloud Object Storage Management Endpoints
+function resolveS3Override(body: Record<string, unknown> | undefined) {
+  if (!body) return undefined;
+  const current = loadSettings();
+  const rawSecret = typeof body.s3SecretAccessKey === 'string' ? body.s3SecretAccessKey : undefined;
+  return {
+    s3Endpoint: typeof body.s3Endpoint === 'string' ? body.s3Endpoint : current.s3Endpoint,
+    s3Region: typeof body.s3Region === 'string' ? body.s3Region : current.s3Region,
+    s3Bucket: typeof body.s3Bucket === 'string' ? body.s3Bucket : current.s3Bucket,
+    s3AccessKeyId: typeof body.s3AccessKeyId === 'string' ? body.s3AccessKeyId : current.s3AccessKeyId,
+    s3SecretAccessKey:
+      rawSecret && rawSecret !== MASKED_TOKEN ? rawSecret : current.s3SecretAccessKey,
+    s3ForcePathStyle:
+      typeof body.s3ForcePathStyle === 'boolean' ? body.s3ForcePathStyle : current.s3ForcePathStyle
+  };
+}
+
+app.post('/api/storage/s3/test', async (c) => {
+  const body = (await c.req.json().catch(() => undefined)) as Record<string, unknown> | undefined;
+  const result = await testS3Connection(resolveS3Override(body));
+  return c.json(result, result.ok ? 200 : 400);
+});
+
+app.post('/api/storage/s3/cors', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const reqOrigin = c.req.header('origin');
+  const origins: string[] = [];
+  if (reqOrigin) origins.push(reqOrigin);
+  if (Array.isArray(body.origins)) {
+    for (const o of body.origins) {
+      if (typeof o === 'string' && o.trim()) origins.push(o.trim());
+    }
+  }
+  if (!origins.length) origins.push('*');
+  const res = await configureS3Cors(origins, resolveS3Override(body));
+  return c.json({ ...res, origins }, res.ok ? 200 : 400);
+});
+
+app.post('/api/storage/s3/migrate', async (c) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { deleteLocal?: boolean };
+    const status = startLocalToS3Migration({ deleteLocal: body.deleteLocal ?? true });
+    return c.json({ ok: true, status });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.get('/api/storage/s3/migrate/status', (c) => {
+  c.header('Cache-Control', 'no-store');
+  return c.json({ ok: true, status: getMigrationStatus() });
+});
+
+app.post('/api/storage/s3/migrate/stop', (c) => {
+  return c.json({ ok: true, status: stopLocalToS3Migration() });
+});
+
+app.post('/api/storage/s3/backup', async (c) => {
+  try {
+    const result = await runS3VaultBackup();
+    return c.json(result);
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.get('/api/storage/s3/backups', async (c) => {
+  try {
+    const backups = await listS3Backups();
+    return c.json({ ok: true, backups });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message, backups: [] }, 400);
+  }
+});
+
+app.post('/api/storage/s3/cache/clear', (c) => {
+  const result = clearStreamCache();
+  return c.json({ ok: true, ...result });
+});
+
+// Settings & Proxy-Aware Telegram Bot Hot-Reload
+const MASKED_TOKEN = '••••••••';
+
+function maskSettings(settings: ReturnType<typeof loadSettings>) {
+  const { authPasswordHash: _pw, authSessionSecret: _sec, authApiToken: _tok, ...rest } = settings;
+  return {
+    ...rest,
+    telegramBotToken: settings.telegramBotToken ? MASKED_TOKEN : '',
+    s3SecretAccessKey: settings.s3SecretAccessKey ? MASKED_TOKEN : ''
+  };
+}
+
+app.get('/api/settings', (c) => {
+  const settings = loadSettings();
+  return c.json({
+    settings: maskSettings(settings),
+    telegramBotTokenSet: Boolean(settings.telegramBotToken),
+    s3SecretAccessKeySet: Boolean(settings.s3SecretAccessKey),
     watchedDirs: getWatchedDirectories(),
     telegram: getTelegramStatus(),
     httpsReady: hasHttpsCerts(),
@@ -1495,11 +2605,412 @@ app.get('/api/settings', (c) => {
 });
 
 app.put('/api/settings', async (c) => {
-  const body = await c.req.json();
+  const body = (await c.req.json()) as Record<string, unknown>;
+  if (body.musicDir !== undefined) {
+    if (typeof body.musicDir !== 'string') {
+      return c.json({ ok: false, error: 'Invalid music folder path.' }, 400);
+    }
+    const normalizedDir = path.resolve(body.musicDir.trim());
+    if (!path.isAbsolute(body.musicDir.trim()) || normalizedDir === '/') {
+      return c.json(
+        { ok: false, error: 'Music folder must be a valid absolute path and cannot be "/".' },
+        400
+      );
+    }
+    body.musicDir = normalizedDir;
+  }
+  if (body.mprisAllowedPlayers !== undefined) {
+    if (!Array.isArray(body.mprisAllowedPlayers)) {
+      return c.json({ ok: false, error: 'mprisAllowedPlayers must be an array.' }, 400);
+    }
+    body.mprisAllowedPlayers = Array.from(
+      new Set(
+        body.mprisAllowedPlayers
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => normalizePlayerKey(x))
+      )
+    );
+  }
+  if (body.s3StreamMode !== undefined && body.s3StreamMode !== 'redirect' && body.s3StreamMode !== 'proxy') {
+    return c.json({ ok: false, error: 's3StreamMode must be "redirect" or "proxy".' }, 400);
+  }
+  if (body.s3ProxyCacheMaxMb !== undefined) {
+    const n = Number(body.s3ProxyCacheMaxMb);
+    if (!Number.isFinite(n) || n < 0 || n > 51200) {
+      return c.json({ ok: false, error: 's3ProxyCacheMaxMb must be between 0 and 51200.' }, 400);
+    }
+    body.s3ProxyCacheMaxMb = Math.round(n);
+  }
+  if (body.telegramBotToken === MASKED_TOKEN) {
+    delete body.telegramBotToken;
+  }
+  if (body.s3SecretAccessKey === MASKED_TOKEN) {
+    delete body.s3SecretAccessKey;
+  }
+  // Auth secrets are managed exclusively through /api/auth/config
+  delete body.authEnabled;
+  delete body.authPasswordHash;
+  delete body.authSessionSecret;
+  delete body.authApiToken;
+
   const updated = saveSettings(body);
   await startLibraryWatcher();
   restartTelegramBot();
-  return c.json({ ok: true, settings: updated, telegram: getTelegramStatus() });
+  return c.json({
+    ok: true,
+    settings: maskSettings(updated),
+    telegramBotTokenSet: Boolean(updated.telegramBotToken),
+    s3SecretAccessKeySet: Boolean(updated.s3SecretAccessKey),
+    telegram: getTelegramStatus()
+  });
+});
+
+// Telegram Music Hub (TDLib + MTProto Fake-TLS Proxy + Bot Search + Vault Sync)
+app.get('/api/tg/status', (c) => {
+  c.header('Cache-Control', 'no-store');
+  return c.json(getTgClientStatus());
+});
+
+app.put('/api/tg/config', async (c) => {
+  try {
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const status = await updateTgClientConfig(body);
+    return c.json({ ok: true, ...status });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/proxies/import', async (c) => {
+  try {
+    const body = (await c.req.json()) as {
+      text?: string;
+      replace?: boolean;
+      activate?: boolean;
+    };
+    const res = await importProxies(body.text || '', {
+      replace: Boolean(body.replace),
+      activate: body.activate !== false
+    });
+    return c.json({ ok: true, ...res });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.put('/api/tg/proxies/:id', async (c) => {
+  try {
+    const body = (await c.req.json()) as { text?: string; activate?: boolean };
+    const status = await updateProxy(c.req.param('id'), body.text || '', body.activate !== false);
+    return c.json({ ok: true, ...status });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/proxies/clear-dead', async (c) => {
+  const res = await clearDeadProxies();
+  return c.json({ ok: true, ...res });
+});
+
+app.post('/api/tg/proxies/ping', async (c) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as { autoSelectFastest?: boolean };
+    const res = await pingAllProxies(Boolean(body.autoSelectFastest));
+    return c.json({ ok: true, ...res });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/proxies/:id/activate', async (c) => {
+  try {
+    await activateProxy(c.req.param('id'));
+    return c.json({ ok: true, ...getTgClientStatus() });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.delete('/api/tg/proxies/:id', async (c) => {
+  await deleteProxy(c.req.param('id'));
+  return c.json({ ok: true, ...getTgClientStatus() });
+});
+
+app.post('/api/tg/auth/qr', async (c) => {
+  try {
+    await requestQrLogin();
+    return c.json({ ok: true, ...getTgClientStatus() });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/auth/phone', async (c) => {
+  try {
+    const body = (await c.req.json()) as { phoneNumber?: string };
+    if (!body.phoneNumber?.trim()) {
+      return c.json({ ok: false, error: 'Phone number required.' }, 400);
+    }
+    await submitPhone(body.phoneNumber);
+    return c.json({ ok: true, ...getTgClientStatus() });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/auth/code', async (c) => {
+  try {
+    const body = (await c.req.json()) as { code?: string };
+    if (!body.code?.trim()) {
+      return c.json({ ok: false, error: 'Login code required.' }, 400);
+    }
+    await submitCode(body.code);
+    return c.json({ ok: true, ...getTgClientStatus() });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/auth/password', async (c) => {
+  try {
+    const body = (await c.req.json()) as { password?: string };
+    if (!body.password) {
+      return c.json({ ok: false, error: '2FA password required.' }, 400);
+    }
+    await submitPassword(body.password);
+    return c.json({ ok: true, ...getTgClientStatus() });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/auth/logout', async (c) => {
+  await logoutTgClient();
+  return c.json({ ok: true, ...getTgClientStatus() });
+});
+
+app.get('/api/tg/bot/messages', async (c) => {
+  try {
+    const bot = c.req.query('bot') || '';
+    const limit = Math.min(50, Math.max(5, Number(c.req.query('limit') || 25)));
+    const data = await getBotMessages(bot, limit);
+    return c.json({ ok: true, ...data });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/bot/search', async (c) => {
+  try {
+    const body = (await c.req.json()) as { bot?: string; query?: string };
+    const data = await searchBot(body.bot || '', body.query || '');
+    return c.json({ ok: true, ...data });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/bot/click', async (c) => {
+  try {
+    const body = (await c.req.json()) as {
+      chatId?: number;
+      messageId?: number;
+      dataBase64?: string;
+    };
+    if (!body.chatId || !body.messageId || !body.dataBase64) {
+      return c.json({ ok: false, error: 'chatId, messageId, and dataBase64 required.' }, 400);
+    }
+    const data = await clickBotButton(body.chatId, body.messageId, body.dataBase64);
+    return c.json({ ok: true, ...data });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/download', async (c) => {
+  try {
+    const body = (await c.req.json()) as { chatId?: number; messageId?: number };
+    if (!body.chatId || !body.messageId) {
+      return c.json({ ok: false, error: 'chatId and messageId required.' }, 400);
+    }
+    const job = await queueMessageDownload(body.chatId, body.messageId);
+    return c.json({ ok: true, job });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.get('/api/tg/chats', async (c) => {
+  try {
+    const chats = await listSyncableChats();
+    return c.json({ ok: true, chats });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.get('/api/tg/sync/preview', async (c) => {
+  try {
+    const chatId = Number(c.req.query('chatId'));
+    const limit = Math.min(300, Math.max(20, Number(c.req.query('limit') || 100)));
+    if (!Number.isFinite(chatId)) {
+      return c.json({ ok: false, error: 'chatId required.' }, 400);
+    }
+    const items = await previewChatAudio(chatId, limit);
+    return c.json({ ok: true, items });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/tg/sync/run', async (c) => {
+  try {
+    const body = (await c.req.json()) as { chatId?: number; limit?: number };
+    if (!body.chatId) {
+      return c.json({ ok: false, error: 'chatId required.' }, 400);
+    }
+    const limit = Math.min(300, Math.max(20, Number(body.limit || 100)));
+    const progress = await syncChatAudio(body.chatId, limit);
+    return c.json({ ok: true, progress });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+// Zero-Login Proxy Music Extractor, Search & Bulk Downloader (yt-dlp + ffmpeg)
+app.get('/api/downloader/status', async (c) => {
+  const [tools, detectedProxies] = await Promise.all([
+    checkDownloaderTools(),
+    detectLocalProxies()
+  ]);
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    ok: true,
+    tools,
+    detectedProxies,
+    ...getDownloaderStatus()
+  });
+});
+
+app.get('/api/downloader/export-names', (c) => {
+  const lowQuality = c.req.query('lowQuality') === '1';
+  const result = exportLibraryNames(lowQuality);
+  return c.json({ ok: true, ...result });
+});
+
+app.post('/api/downloader/extract', async (c) => {
+  try {
+    const body = (await c.req.json()) as { content?: string; filename?: string };
+    const items = extractAndAnnotateSongs(body.content || '', body.filename);
+    return c.json({ ok: true, items, total: items.length });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/downloader/search', async (c) => {
+  try {
+    const body = (await c.req.json()) as { query?: string; proxyUrl?: string };
+    const results = await searchMusic(body.query || '', body.proxyUrl);
+    return c.json({ ok: true, results });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/downloader/download', async (c) => {
+  try {
+    const body = (await c.req.json()) as {
+      url?: string;
+      query?: string;
+      title?: string;
+      artist?: string;
+      format?: 'mp3' | 'm4a';
+      proxyUrl?: string;
+    };
+    if (!body.url?.trim() && !body.query?.trim()) {
+      return c.json({ ok: false, error: 'URL or search query required.' }, 400);
+    }
+    const job = queueDirectDownload(body);
+    return c.json({ ok: true, job });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/downloader/bulk', async (c) => {
+  try {
+    const body = (await c.req.json()) as {
+      queries?: string[];
+      format?: 'mp3' | 'm4a';
+      skipExisting?: boolean;
+      proxyUrl?: string;
+    };
+    if (!Array.isArray(body.queries) || !body.queries.length) {
+      return c.json({ ok: false, error: 'Provide at least one song name.' }, 400);
+    }
+    const progress = startBulkDownload({
+      queries: body.queries,
+      format: body.format,
+      skipExisting: body.skipExisting,
+      proxyUrl: body.proxyUrl
+    });
+    return c.json({ ok: true, progress });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/downloader/bulk/stop', (c) => {
+  const progress = stopBulkDownload();
+  return c.json({ ok: true, progress });
+});
+
+app.post('/api/downloader/retry-failed', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { proxyUrl?: string };
+  const res = retryFailedDownloads(body.proxyUrl);
+  return c.json({ ok: true, ...res });
+});
+
+// Spotify Playlist -> Telegram Bot Handoff & Auto-Playlist Sync
+app.post('/api/spotify/extract', async (c) => {
+  try {
+    const body = (await c.req.json()) as {
+      url?: string;
+      csv?: string;
+      filename?: string;
+      proxyUrl?: string;
+    };
+    let extracted;
+    if (body.csv?.trim()) {
+      extracted = parseSpotifyCsv(body.csv, body.filename);
+    } else if (body.url?.trim()) {
+      extracted = await fetchSpotifyPlaylistFromUrl(body.url, body.proxyUrl);
+    } else {
+      return c.json({ ok: false, error: 'Provide a Spotify playlist URL or Exportify CSV file.' }, 400);
+    }
+    const annotated = annotateSpotifyTracks(extracted);
+    return c.json({ ok: true, ...annotated });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
+});
+
+app.post('/api/spotify/sync-playlist', async (c) => {
+  try {
+    const body = (await c.req.json()) as {
+      name?: string;
+      tracks?: Array<{ title?: string; artist?: string; query: string }>;
+    };
+    if (!Array.isArray(body.tracks) || !body.tracks.length) {
+      return c.json({ ok: false, error: 'Track list required.' }, 400);
+    }
+    const res = syncSpotifyPlaylistToLibrary(body.name || 'Spotify Playlist', body.tracks);
+    return c.json({ ok: true, ...res });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 400);
+  }
 });
 
 // Vault Backup & Export (WAL-safe SQLite snapshot + full JSON history export)
@@ -1760,14 +3271,32 @@ app.get('*', (c) => {
 });
 
 async function bootstrap() {
+  ensureAuthSecrets();
   const settings = loadSettings();
   await startLibraryWatcher();
+  startS3BackupScheduler();
+  try {
+    const mig = await migrateExistingMultiArtistTracks();
+    if (mig.migratedTracks > 0 || mig.cleanedArtists > 0) {
+      console.log(
+        `[PulseWrap] Migrated ${mig.migratedTracks} multi-artist/album tracks (cleaned ${mig.cleanedArtists} combined/orphan artists).`
+      );
+    }
+  } catch (err) {
+    console.warn('[PulseWrap] Multi-artist migration warning:', (err as Error).message);
+  }
   restartTelegramBot();
+  void initTgClientIfConfigured();
 
-  serve({
+  const httpServer = serve({
     fetch: app.fetch,
-    hostname: '0.0.0.0',
+    hostname: '::',
     port: settings.httpPort
+  });
+  httpServer.on('error', (err: NodeJS.ErrnoException) => {
+    if (err.code === 'EADDRNOTAVAIL' || err.code === 'EAFNOSUPPORT') {
+      serve({ fetch: app.fetch, hostname: '0.0.0.0', port: settings.httpPort });
+    }
   });
 
   const lanIps = getLanAddresses();
@@ -1777,6 +3306,7 @@ async function bootstrap() {
   }
 
   if (hasHttpsCerts()) {
+    ensureCertCoversCurrentIps();
     const httpsServer = createAdaptorServer({
       fetch: app.fetch,
       createServer: https.createServer,
@@ -1785,12 +3315,18 @@ async function bootstrap() {
         key: fs.readFileSync(path.join(CERTS_DIR, 'server-key.pem')),
         ecdhCurve: 'X25519:P-256'
       }
+    }) as https.Server;
+    httpsServer.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'EADDRNOTAVAIL' || err.code === 'EAFNOSUPPORT') {
+        httpsServer.listen(settings.httpsPort, '0.0.0.0');
+      }
     });
-    httpsServer.listen(settings.httpsPort, '0.0.0.0', () => {
+    httpsServer.listen(settings.httpsPort, '::', () => {
       console.log(
         `[PulseWrap] Local Wi-Fi HTTPS PWA ready on https://${lanIps[0] || '127.0.0.1'}:${settings.httpsPort}`
       );
     });
+    setInterval(() => ensureCertCoversCurrentIps(httpsServer), 30_000).unref();
   } else {
     console.log('[PulseWrap] HTTPS certs not found yet — run `npm run setup:https` to enable iOS Offline PWA.');
   }

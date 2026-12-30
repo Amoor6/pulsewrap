@@ -1,11 +1,13 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Camera,
   CheckCircle2,
   Disc3,
+  HardDriveDownload,
   Loader2,
   MoreHorizontal,
+  Pencil,
   Play,
   Search,
   Shuffle,
@@ -15,17 +17,22 @@ import {
   Users,
   X
 } from 'lucide-react';
-import type { Artist, Track } from '../types';
+import type { Artist, ArtistRef, Track } from '../types';
 import { apiFetch } from '../serverConnection';
 import { SongRow } from './SongRow';
 import { CoverArt } from './CoverArt';
-import { sortAlbumTracks } from './AlbumsView';
+import { getAlbumGrouping, sortAlbumTracks } from './AlbumsView';
+import { EditAlbumModal } from './EditAlbumModal';
 
 interface AlbumGroup {
+  key: string;
   name: string;
+  artistName: string;
+  albumArtists: ArtistRef[];
   year: number | null;
   coverPath: string | null;
   tracks: Track[];
+  totalDurationSec: number;
 }
 
 function formatTime(sec: number): string {
@@ -33,6 +40,24 @@ function formatTime(sec: number): string {
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function formatAlbumDuration(sec: number): string {
+  const mins = Math.round(sec / 60);
+  if (mins < 60) return `${mins} min`;
+  const h = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem ? `${h}h ${rem}m` : `${h}h`;
+}
+
+function getTrackCreditedArtistIds(track: Track): number[] {
+  if (track.artists?.length) return track.artists.map((a) => a.id);
+  return [track.artist_id];
+}
+
+function getTrackAlbumOwnerIds(track: Track): number[] {
+  if (track.album_artists?.length) return track.album_artists.map((a) => a.id);
+  return getTrackCreditedArtistIds(track);
 }
 
 export function ArtistsView({
@@ -47,6 +72,7 @@ export function ArtistsView({
   onOpenTrackMenu,
   onQueueTrack,
   onAssignArtist,
+  onDownloadAlbum,
   onLibraryChanged,
   onNotify
 }: {
@@ -61,14 +87,22 @@ export function ArtistsView({
   onOpenTrackMenu: (track: Track, playlistOnly?: boolean) => void;
   onQueueTrack: (track: Track) => void;
   onAssignArtist: (track: Track) => void;
+  onDownloadAlbum?: (tracks: Track[]) => void;
   onLibraryChanged: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [subTab, setSubTab] = useState<'all' | 'unassigned'>('all');
   const [search, setSearch] = useState('');
   const [artistViewMode, setArtistViewMode] = useState<'grouped' | 'all'>('grouped');
+  const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
+  const [editingAlbum, setEditingAlbum] = useState(false);
   const [fetchingCover, setFetchingCover] = useState(false);
   const [uploadingCover, setUploadingCover] = useState(false);
+
+  useEffect(() => {
+    setSelectedAlbumKey(null);
+    setEditingAlbum(false);
+  }, [selectedArtistId]);
 
   const playableTracks = useMemo(
     () => tracks.filter((t) => Boolean(t.playable) || offlineIds.has(t.id)),
@@ -86,29 +120,40 @@ export function ArtistsView({
   const knownArtists = useMemo(() => {
     const byArtistId = new Map<number, Track[]>();
     for (const t of playableTracks) {
-      const list = byArtistId.get(t.artist_id) || [];
-      list.push(t);
-      byArtistId.set(t.artist_id, list);
+      for (const aid of getTrackCreditedArtistIds(t)) {
+        const list = byArtistId.get(aid) || [];
+        list.push(t);
+        byArtistId.set(aid, list);
+      }
     }
 
     return artists
       .filter((a) => a.name.toLowerCase() !== 'unknown artist' && (byArtistId.get(a.id)?.length || 0) > 0)
       .map((a) => {
         const list = byArtistId.get(a.id) || [];
-        const albumCounts = new Map<string, number>();
+        const ownedAlbumKeys = new Set<string>();
+        const albumTrackCounts = new Map<string, number>();
         for (const t of list) {
-          if (t.album?.trim()) {
-            const key = t.album.trim().toLowerCase();
-            albumCounts.set(key, (albumCounts.get(key) || 0) + 1);
-          }
+          const grp = getAlbumGrouping(t);
+          if (!grp) continue;
+          albumTrackCounts.set(grp.key, (albumTrackCounts.get(grp.key) || 0) + 1);
         }
-        const albumCount = Array.from(albumCounts.values()).filter((c) => c >= 2).length;
+        for (const t of list) {
+          const grp = getAlbumGrouping(t);
+          if (!grp) continue;
+          const ownerIds = getTrackAlbumOwnerIds(t);
+          if (!ownerIds.includes(a.id)) continue;
+          const isRealAlbum =
+            (albumTrackCounts.get(grp.key) || 0) >= 2 ||
+            grp.albumName.toLowerCase() !== t.title.trim().toLowerCase();
+          if (isRealAlbum) ownedAlbumKeys.add(grp.key);
+        }
         const fallbackCover = a.image_path || list.find((t) => t.cover_path)?.cover_path || null;
         return {
           ...a,
           displayCover: fallbackCover,
           playableCount: list.length,
-          albumCount
+          albumCount: ownedAlbumKeys.size
         };
       })
       .filter((a) => !search.trim() || a.name.toLowerCase().includes(search.toLowerCase()));
@@ -121,45 +166,68 @@ export function ArtistsView({
 
   const artistTracks = useMemo(() => {
     if (!selectedArtist) return [];
-    return playableTracks.filter((t) => t.artist_id === selectedArtist.id);
+    return playableTracks.filter((t) => getTrackCreditedArtistIds(t).includes(selectedArtist.id));
   }, [playableTracks, selectedArtist]);
 
   const { albums, singles } = useMemo(() => {
-    const byAlbum = new Map<string, Track[]>();
-    const noAlbum: Track[] = [];
+    if (!selectedArtist) return { albums: [] as AlbumGroup[], singles: [] as Track[] };
 
+    // Index all playable tracks by album grouping so owned albums show the complete tracklist
+    const allByAlbumKey = new Map<string, { meta: NonNullable<ReturnType<typeof getAlbumGrouping>>; tracks: Track[] }>();
+    for (const t of playableTracks) {
+      const grp = getAlbumGrouping(t);
+      if (!grp) continue;
+      const entry = allByAlbumKey.get(grp.key) || { meta: grp, tracks: [] };
+      entry.tracks.push(t);
+      allByAlbumKey.set(grp.key, entry);
+    }
+
+    const ownedKeys = new Set<string>();
     for (const t of artistTracks) {
-      const alb = t.album?.trim();
-      if (!alb) {
-        noAlbum.push(t);
-      } else {
-        const key = alb.toLowerCase();
-        const arr = byAlbum.get(key) || [];
-        arr.push(t);
-        byAlbum.set(key, arr);
+      const grp = getAlbumGrouping(t);
+      if (!grp) continue;
+      const ownerIds = getTrackAlbumOwnerIds(t);
+      if (!ownerIds.includes(selectedArtist.id)) continue;
+      const fullAlbum = allByAlbumKey.get(grp.key);
+      const isRealAlbum =
+        (fullAlbum?.tracks.length || 0) >= 2 ||
+        grp.albumName.toLowerCase() !== t.title.trim().toLowerCase();
+      if (isRealAlbum) {
+        ownedKeys.add(grp.key);
       }
     }
 
     const albumList: AlbumGroup[] = [];
-    const singleList: Track[] = [...noAlbum];
-
-    for (const group of byAlbum.values()) {
-      if (group.length >= 2) {
-        const sortedGroup = sortAlbumTracks(group);
-        albumList.push({
-          name: sortedGroup[0].album || 'Album',
-          year: sortedGroup.find((t) => t.release_year)?.release_year || null,
-          coverPath: sortedGroup.find((t) => t.cover_path)?.cover_path || null,
-          tracks: sortedGroup
-        });
-      } else {
-        singleList.push(...group);
-      }
+    for (const key of ownedKeys) {
+      const entry = allByAlbumKey.get(key);
+      if (!entry) continue;
+      const sortedGroup = sortAlbumTracks(entry.tracks);
+      albumList.push({
+        key,
+        name: sortedGroup[0].album || entry.meta.albumName,
+        artistName: entry.meta.displayArtistName,
+        albumArtists: entry.meta.albumArtists,
+        year: sortedGroup.find((t) => t.release_year)?.release_year || null,
+        coverPath: sortedGroup.find((t) => t.cover_path)?.cover_path || null,
+        tracks: sortedGroup,
+        totalDurationSec: sortedGroup.reduce((sum, t) => sum + (t.duration_sec || 0), 0)
+      });
     }
-
     albumList.sort((a, b) => (b.year || 0) - (a.year || 0) || a.name.localeCompare(b.name));
+
+    const singleList = artistTracks.filter((t) => {
+      const grp = getAlbumGrouping(t);
+      if (!grp) return true;
+      return !ownedKeys.has(grp.key);
+    });
+
     return { albums: albumList, singles: singleList };
-  }, [artistTracks]);
+  }, [artistTracks, playableTracks, selectedArtist]);
+
+  const selectedAlbum = useMemo(
+    () => (selectedAlbumKey ? albums.find((a) => a.key === selectedAlbumKey) || null : null),
+    [albums, selectedAlbumKey]
+  );
 
   const handleAutoFetchCover = async (artist: Artist) => {
     setFetchingCover(true);
@@ -218,9 +286,10 @@ export function ArtistsView({
       onPlayTrack(shuffled[0], shuffled);
     };
 
-    const renderTrackRow = (track: Track, queueIds: number[]) => {
+    const renderTrackRow = (track: Track, queueIds: number[], subtitleOverride?: string) => {
       const active = currentTrackId === track.id;
       const cached = offlineIds.has(track.id);
+      const subText = subtitleOverride ?? track.album ?? '';
       return (
         <SongRow
           key={track.id}
@@ -262,10 +331,10 @@ export function ArtistsView({
               )}
             </div>
             <div className="text-xs text-zinc-400 truncate flex items-center gap-1.5">
-              {track.album && <span className="truncate">{track.album}</span>}
+              {subText && <span className="truncate">{subText}</span>}
               {track.duration_sec > 0 && (
                 <span className="text-zinc-500 shrink-0 tabular-nums">
-                  {track.album ? '• ' : ''}
+                  {subText ? '• ' : ''}
                   {formatTime(track.duration_sec)}
                 </span>
               )}
@@ -287,6 +356,197 @@ export function ArtistsView({
         </SongRow>
       );
     };
+
+    // === Album Drill-Down View Inside Artist Profile ===
+    if (selectedAlbum) {
+      const albumQueue = selectedAlbum.tracks.map((t) => t.id);
+      const undownloaded = selectedAlbum.tracks.filter(
+        (t) => t.playable && !offlineIds.has(t.id)
+      ).length;
+
+      return (
+        <div className="animate-fade-up space-y-4 min-w-0">
+          <button
+            type="button"
+            onClick={() => setSelectedAlbumKey(null)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-400 hover:text-white transition cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" /> Back to {selectedArtist.name}
+          </button>
+
+          <div className="rounded-3xl bg-gradient-to-b from-zinc-900 via-zinc-900/90 to-zinc-950/95 border border-zinc-800/90 p-5 sm:p-7 flex flex-col sm:flex-row items-center sm:items-end gap-5 sm:gap-6 min-w-0">
+            <CoverArt
+              coverPath={selectedAlbum.coverPath}
+              title={selectedAlbum.name}
+              className="w-44 h-44 sm:w-52 sm:h-52 rounded-3xl shadow-2xl ring-1 ring-white/15 mx-auto sm:mx-0 shrink-0"
+            />
+            <div className="flex-1 min-w-0 text-center sm:text-left space-y-2.5 w-full">
+              <div className="text-[11px] font-semibold uppercase tracking-widest text-emerald-400">
+                Album {selectedAlbum.year ? `• ${selectedAlbum.year}` : ''}
+              </div>
+              <h2 className="text-2xl sm:text-3xl font-black text-white leading-tight break-words">
+                {selectedAlbum.name}
+              </h2>
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+                {selectedAlbum.albumArtists.map((aa) => (
+                  <button
+                    key={aa.id}
+                    type="button"
+                    onClick={() => onSelectArtistId(aa.id)}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                      aa.id === selectedArtist.id
+                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                        : 'bg-zinc-950/80 border-zinc-700/80 text-zinc-200 hover:border-emerald-500/40 hover:text-emerald-200'
+                    }`}
+                  >
+                    {aa.name}
+                  </button>
+                ))}
+              </div>
+              <div className="text-xs text-zinc-400 tabular-nums">
+                {selectedAlbum.tracks.length}{' '}
+                {selectedAlbum.tracks.length === 1 ? 'song' : 'songs'} •{' '}
+                {formatAlbumDuration(selectedAlbum.totalDurationSec)}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1.5">
+                <button
+                  type="button"
+                  onClick={() => albumQueue.length && onPlayTrack(albumQueue[0], albumQueue)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-500 text-zinc-950 text-xs font-bold hover:bg-emerald-400 active:scale-95 transition cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" /> Play Album
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const shuffled = [...albumQueue].sort(() => Math.random() - 0.5);
+                    if (shuffled.length) onPlayTrack(shuffled[0], shuffled);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-zinc-200 text-xs font-semibold hover:text-white transition cursor-pointer"
+                >
+                  <Shuffle className="w-3.5 h-3.5" /> Shuffle
+                </button>
+                {onDownloadAlbum && (
+                  <button
+                    type="button"
+                    disabled={undownloaded === 0}
+                    onClick={() => onDownloadAlbum(selectedAlbum.tracks)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                      undownloaded === 0
+                        ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                        : 'bg-zinc-950 border-cyan-500/35 text-cyan-300 hover:bg-zinc-800'
+                    }`}
+                  >
+                    {undownloaded === 0 ? (
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                    ) : (
+                      <HardDriveDownload className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {undownloaded === 0 ? 'Saved Offline' : `Save Album (${undownloaded})`}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setEditingAlbum(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-zinc-200 text-xs font-semibold hover:text-white hover:bg-zinc-800 transition cursor-pointer"
+                >
+                  <Pencil className="w-3.5 h-3.5 text-emerald-400" /> Edit Album
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-1.5 min-w-0">
+            {selectedAlbum.tracks.map((track, idx) => {
+              const active = currentTrackId === track.id;
+              const cached = offlineIds.has(track.id);
+              const displayNum = track.track_number ?? idx + 1;
+              const showTrackArtist =
+                track.artist_name.trim().toLowerCase() !==
+                selectedAlbum.artistName.trim().toLowerCase();
+              return (
+                <SongRow
+                  key={track.id}
+                  onQueue={() => onQueueTrack(track)}
+                  onPlaylist={() => onOpenTrackMenu(track, true)}
+                  onMenu={() => onOpenTrackMenu(track)}
+                  onPlay={() => onPlayTrack(track.id, albumQueue)}
+                  className={`group flex items-center gap-3 p-2.5 rounded-2xl border transition min-w-0 cursor-pointer ${
+                    active
+                      ? 'bg-emerald-500/10 border-emerald-500/35'
+                      : 'bg-zinc-900/45 border-zinc-900/90 hover:bg-zinc-900/90 hover:border-zinc-800'
+                  }`}
+                >
+                  <span className="w-6 text-center text-xs font-bold tabular-nums text-zinc-500 shrink-0">
+                    {active && isPlaying ? '▶' : displayNum}
+                  </span>
+                  <div className="flex-1 min-w-0">
+                    <div className={`text-sm font-semibold truncate ${active ? 'text-emerald-400' : 'text-zinc-100'}`}>
+                      {track.title}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-xs text-zinc-400 min-w-0">
+                      {showTrackArtist && (
+                        <span className="truncate text-zinc-300">{track.artist_name}</span>
+                      )}
+                      {track.duration_sec > 0 && (
+                        <span className="tabular-nums shrink-0">
+                          {showTrackArtist ? '• ' : ''}
+                          {formatTime(track.duration_sec)}
+                        </span>
+                      )}
+                      {track.play_count > 0 && (
+                        <span className="text-emerald-400/90 tabular-nums shrink-0">• {track.play_count}x</span>
+                      )}
+                      {cached && <span className="text-cyan-300 shrink-0">• Saved</span>}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenTrackMenu(track);
+                    }}
+                    className="p-2 rounded-xl text-zinc-500 hover:text-white cursor-pointer shrink-0"
+                    title="Track options"
+                  >
+                    <MoreHorizontal className="w-4 h-4" />
+                  </button>
+                </SongRow>
+              );
+            })}
+          </div>
+
+          {editingAlbum && (
+            <EditAlbumModal
+              albumName={selectedAlbum.name}
+              albumArtists={selectedAlbum.albumArtists}
+              releaseYear={selectedAlbum.year}
+              trackIds={albumQueue}
+              allArtists={artists}
+              onClose={() => setEditingAlbum(false)}
+              onSaved={(msg) => {
+                onNotify('success', msg);
+                setSelectedAlbumKey(null);
+                onLibraryChanged();
+              }}
+            />
+          )}
+        </div>
+      );
+    }
+
+    // Use track-level play sum so multi-artist plays don't inflate the denominator
+    const totalTrackPlays = tracks.reduce((sum, t) => sum + (t.play_count || 0), 0);
+    const sharePct =
+      totalTrackPlays > 0 && selectedArtist.play_count > 0
+        ? Math.min(100, Math.max(1, Math.round((selectedArtist.play_count / totalTrackPlays) * 100)))
+        : 0;
+    const topTrack = [...artistTracks].sort(
+      (a, b) => b.play_count - a.play_count || b.listened_minutes - a.listened_minutes
+    )[0];
 
     return (
       <div className="animate-fade-up space-y-5 min-w-0">
@@ -335,41 +595,29 @@ export function ArtistsView({
               <p className="text-xs text-zinc-400">
                 {artistTracks.length} {artistTracks.length === 1 ? 'song' : 'songs'}
                 {albums.length > 0 && ` • ${albums.length} ${albums.length === 1 ? 'album' : 'albums'}`}
-                {singles.length > 0 && ` • ${singles.length} ${singles.length === 1 ? 'single' : 'singles'}`}
+                {singles.length > 0 && ` • ${singles.length} ${singles.length === 1 ? 'single/feature' : 'singles & features'}`}
                 {selectedArtist.play_count > 0 && ` • ${selectedArtist.play_count} plays`}
               </p>
 
-              {/* Artist Listening Insights Pill Row */}
-              {(() => {
-                const totalAllPlays = artists.reduce((sum, a) => sum + (a.play_count || 0), 0);
-                const sharePct =
-                  totalAllPlays > 0 && selectedArtist.play_count > 0
-                    ? Math.max(1, Math.round((selectedArtist.play_count / totalAllPlays) * 100))
-                    : 0;
-                const topTrack = [...artistTracks].sort(
-                  (a, b) => b.play_count - a.play_count || b.listened_minutes - a.listened_minutes
-                )[0];
-                if (!selectedArtist.play_count && !selectedArtist.listened_minutes) return null;
-                return (
-                  <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 text-[11px]">
-                    {selectedArtist.listened_minutes > 0 && (
-                      <span className="px-2.5 py-1 rounded-xl bg-zinc-950/80 border border-zinc-800 text-zinc-300 tabular-nums">
-                        {selectedArtist.listened_minutes} min listened
-                      </span>
-                    )}
-                    {sharePct > 0 && (
-                      <span className="px-2.5 py-1 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold tabular-nums">
-                        {sharePct}% of your plays
-                      </span>
-                    )}
-                    {topTrack && topTrack.play_count > 0 && (
-                      <span className="px-2.5 py-1 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 truncate max-w-[240px]">
-                        #1: {topTrack.title} ({topTrack.play_count}x)
-                      </span>
-                    )}
-                  </div>
-                );
-              })()}
+              {(selectedArtist.play_count > 0 || selectedArtist.listened_minutes > 0) && (
+                <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 text-[11px]">
+                  {selectedArtist.listened_minutes > 0 && (
+                    <span className="px-2.5 py-1 rounded-xl bg-zinc-950/80 border border-zinc-800 text-zinc-300 tabular-nums">
+                      {selectedArtist.listened_minutes} min listened
+                    </span>
+                  )}
+                  {sharePct > 0 && (
+                    <span className="px-2.5 py-1 rounded-xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-semibold tabular-nums">
+                      {sharePct}% of your plays
+                    </span>
+                  )}
+                  {topTrack && topTrack.play_count > 0 && (
+                    <span className="px-2.5 py-1 rounded-xl bg-indigo-500/15 border border-indigo-500/30 text-indigo-200 truncate max-w-[240px]">
+                      #1: {topTrack.title} ({topTrack.play_count}x)
+                    </span>
+                  )}
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1">
                 {allIds.length > 0 && (
@@ -438,47 +686,76 @@ export function ArtistsView({
           </div>
         ) : (
           <div className="space-y-6">
-            {/* Albums Section */}
+            {/* Clean Spotify-Style Albums Card Grid */}
             {albums.length > 0 && (
-              <div className="space-y-3">
+              <div className="space-y-3.5">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
                   <Disc3 className="w-3.5 h-3.5 text-indigo-400" /> Albums ({albums.length})
                 </h3>
-                <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 min-w-0">
                   {albums.map((alb) => {
                     const albumQueue = alb.tracks.map((t) => t.id);
+                    const allSaved = alb.tracks.every((t) => offlineIds.has(t.id));
+                    const isJoint = alb.albumArtists.length > 1;
+                    const coArtists = alb.albumArtists.filter((aa) => aa.id !== selectedArtist.id);
                     return (
                       <div
-                        key={alb.name}
-                        className="rounded-3xl bg-zinc-900/60 border border-zinc-800/80 p-3.5 sm:p-4 space-y-3"
+                        key={alb.key}
+                        onClick={() => setSelectedAlbumKey(alb.key)}
+                        className="group text-left rounded-3xl bg-zinc-900/70 border border-zinc-800/80 hover:border-zinc-600/80 hover:bg-zinc-900 p-3 space-y-2.5 transition active:scale-[0.98] cursor-pointer min-w-0 shadow-lg shadow-black/20"
                       >
-                        <div className="flex items-center justify-between gap-3 min-w-0">
-                          <div className="flex items-center gap-3 min-w-0">
-                            <CoverArt
-                              coverPath={alb.coverPath}
-                              title={alb.name}
-                              className="w-12 h-12 rounded-2xl shrink-0"
-                            />
-                            <div className="min-w-0">
-                              <div className="text-sm sm:text-base font-bold text-white truncate">
-                                {alb.name}
-                              </div>
-                              <div className="text-xs text-zinc-400">
-                                {alb.tracks.length} tracks{alb.year ? ` • ${alb.year}` : ''}
-                              </div>
-                            </div>
-                          </div>
+                        <div className="relative aspect-square w-full overflow-hidden rounded-2xl ring-1 ring-white/5">
+                          <CoverArt
+                            coverPath={alb.coverPath}
+                            title={alb.name}
+                            className="w-full h-full rounded-2xl group-hover:scale-[1.03] transition-transform duration-300"
+                          />
+                          {allSaved && (
+                            <span
+                              className="absolute top-2.5 right-2.5 p-1 rounded-full bg-zinc-950/80 text-emerald-400 backdrop-blur"
+                              title="Album saved offline"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                            </span>
+                          )}
                           <button
                             type="button"
-                            onClick={() => onPlayTrack(albumQueue[0], albumQueue)}
-                            className="p-2.5 rounded-full bg-emerald-500 text-zinc-950 hover:bg-emerald-400 active:scale-90 transition cursor-pointer shrink-0"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (albumQueue.length) onPlayTrack(albumQueue[0], albumQueue);
+                            }}
+                            className="absolute bottom-2.5 right-2.5 p-2.5 rounded-full bg-emerald-500 text-zinc-950 shadow-xl hover:bg-emerald-400 active:scale-90 transition sm:opacity-0 sm:group-hover:opacity-100 cursor-pointer"
                             title={`Play ${alb.name}`}
                           >
                             <Play className="w-4 h-4 fill-current ml-0.5" />
                           </button>
                         </div>
-                        <div className="space-y-1.5">
-                          {alb.tracks.map((t) => renderTrackRow(t, albumQueue))}
+                        <div className="min-w-0 px-0.5">
+                          <div className="text-sm sm:text-[15px] font-bold text-white truncate">
+                            {alb.name}
+                          </div>
+                          <div className="text-xs text-zinc-400 truncate mt-0.5 tabular-nums">
+                            {alb.year ? `${alb.year} • ` : ''}
+                            {alb.tracks.length} {alb.tracks.length === 1 ? 'track' : 'tracks'}
+                          </div>
+                          {isJoint && (
+                            <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                              {coArtists.map((ca) => (
+                                <button
+                                  key={ca.id}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onSelectArtistId(ca.id);
+                                  }}
+                                  className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25 transition cursor-pointer truncate max-w-full"
+                                  title={`Open ${ca.name} profile`}
+                                >
+                                  with {ca.name}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       </div>
                     );
@@ -487,19 +764,26 @@ export function ArtistsView({
               </div>
             )}
 
-            {/* Singles Section */}
+            {/* Singles & Features Section */}
             {singles.length > 0 && (
-              <div className="space-y-2.5">
+              <div className={`space-y-3 ${albums.length > 0 ? 'pt-6 border-t border-zinc-800/80' : ''}`}>
                 <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-400">
-                  Singles &amp; Standalone Tracks ({singles.length})
+                  Singles &amp; Features ({singles.length})
                 </h3>
                 <div className="space-y-1.5">
-                  {singles.map((t) =>
-                    renderTrackRow(
+                  {singles.map((t) => {
+                    const isCollab = (t.artists?.length || 1) > 1;
+                    const sub = isCollab
+                      ? t.album
+                        ? `${t.artist_name} • ${t.album}`
+                        : t.artist_name
+                      : t.album || '';
+                    return renderTrackRow(
                       t,
-                      singles.map((s) => s.id)
-                    )
-                  )}
+                      singles.map((s) => s.id),
+                      sub
+                    );
+                  })}
                 </div>
               </div>
             )}

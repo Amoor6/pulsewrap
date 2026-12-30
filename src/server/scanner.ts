@@ -4,7 +4,7 @@ import path from 'node:path';
 import chokidar, { type FSWatcher } from 'chokidar';
 import { loadSettings } from './config.js';
 import { db } from './db.js';
-import { computeFileQuality, indexAudioFile } from './metadata.js';
+import { cleanupOrphanArtists, computeFileQuality, indexAudioFile } from './metadata.js';
 
 const AUDIO_EXTENSIONS = new Set([
   '.mp3',
@@ -55,11 +55,12 @@ function isInsideWatchedDirs(filePath: string, watchedDirs: string[]): boolean {
 export function pruneMissingFiles(): number {
   const watchedDirs = getWatchedDirectories();
   const rows = db
-    .prepare('SELECT id, file_path FROM tracks WHERE file_path IS NOT NULL')
-    .all() as Array<{ id: number; file_path: string }>;
+    .prepare('SELECT id, file_path, storage_key FROM tracks WHERE file_path IS NOT NULL')
+    .all() as Array<{ id: number; file_path: string; storage_key: string | null }>;
 
   const countSessions = db.prepare('SELECT COUNT(*) AS c FROM play_sessions WHERE track_id = ?');
   const detachFile = db.prepare('UPDATE tracks SET file_path = NULL, file_size = 0 WHERE id = ?');
+  const clearLocalOnly = db.prepare('UPDATE tracks SET file_path = NULL WHERE id = ?');
   const deleteTrack = db.prepare('DELETE FROM tracks WHERE id = ?');
 
   let pruned = 0;
@@ -67,6 +68,11 @@ export function pruneMissingFiles(): number {
     const missingOnDisk = !fs.existsSync(row.file_path);
     const outsideWatched = !isInsideWatchedDirs(row.file_path, watchedDirs);
     if (missingOnDisk || outsideWatched) {
+      if (row.storage_key) {
+        // Track is backed by S3; only clear stale local path, keep playable & file_size intact
+        clearLocalOnly.run(row.id);
+        continue;
+      }
       const { c } = countSessions.get(row.id) as { c: number };
       if (c > 0) {
         detachFile.run(row.id);
@@ -78,7 +84,60 @@ export function pruneMissingFiles(): number {
   }
 
   if (pruned > 0) {
-    db.prepare('DELETE FROM artists WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks)').run();
+    cleanupOrphanArtists();
+  }
+  return pruned;
+}
+
+export async function pruneMissingFilesAsync(): Promise<number> {
+  const watchedDirs = getWatchedDirectories();
+  const rows = db
+    .prepare('SELECT id, file_path, storage_key FROM tracks WHERE file_path IS NOT NULL')
+    .all() as Array<{ id: number; file_path: string; storage_key: string | null }>;
+
+  const countSessions = db.prepare('SELECT COUNT(*) AS c FROM play_sessions WHERE track_id = ?');
+  const detachFile = db.prepare('UPDATE tracks SET file_path = NULL, file_size = 0 WHERE id = ?');
+  const clearLocalOnly = db.prepare('UPDATE tracks SET file_path = NULL WHERE id = ?');
+  const deleteTrack = db.prepare('DELETE FROM tracks WHERE id = ?');
+
+  const toPrune: Array<{ id: number; storage_key: string | null }> = [];
+  const checkConcurrency = 16;
+  let idx = 0;
+  const worker = async () => {
+    while (idx < rows.length) {
+      const row = rows[idx++];
+      if (!isInsideWatchedDirs(row.file_path, watchedDirs)) {
+        toPrune.push({ id: row.id, storage_key: row.storage_key });
+        continue;
+      }
+      try {
+        await fs.promises.access(row.file_path);
+      } catch {
+        toPrune.push({ id: row.id, storage_key: row.storage_key });
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(checkConcurrency, rows.length) }, () => worker())
+  );
+
+  let pruned = 0;
+  for (const item of toPrune) {
+    if (item.storage_key) {
+      clearLocalOnly.run(item.id);
+      continue;
+    }
+    const { c } = countSessions.get(item.id) as { c: number };
+    if (c > 0) {
+      detachFile.run(item.id);
+    } else {
+      deleteTrack.run(item.id);
+    }
+    pruned++;
+  }
+
+  if (pruned > 0) {
+    cleanupOrphanArtists();
   }
   return pruned;
 }
@@ -186,6 +245,15 @@ export async function scanLibraryNow(): Promise<{
 
 export async function startLibraryWatcher(): Promise<void> {
   const settings = loadSettings();
+  if (settings.disableLocalWatcher) {
+    if (watcher) {
+      await watcher.close();
+      watcher = null;
+      currentWatchKey = '';
+    }
+    pruneMissingFiles();
+    return;
+  }
   const dirs = getWatchedDirectories();
   const key = dirs.join('::');
 
@@ -224,6 +292,10 @@ export async function startLibraryWatcher(): Promise<void> {
   });
 
   watcher.on('unlink', () => {
-    pruneMissingFiles();
+    void pruneMissingFilesAsync();
+  });
+
+  watcher.on('unlinkDir', () => {
+    void pruneMissingFilesAsync();
   });
 }

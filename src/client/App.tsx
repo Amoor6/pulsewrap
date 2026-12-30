@@ -9,6 +9,7 @@ import {
   CheckSquare,
   ChevronDown,
   Clock,
+  Cloud,
   CloudDownload,
   Copy,
   Disc3,
@@ -18,11 +19,13 @@ import {
   FolderSync,
   HardDriveDownload,
   Heart,
+  Laptop,
   Library,
   ListEnd,
   ListMusic,
   ListPlus,
   Loader2,
+  Lock,
   Mic2,
   Moon,
   MoreHorizontal,
@@ -34,6 +37,7 @@ import {
   Repeat1,
   RefreshCw,
   Search,
+  Send,
   Settings,
   Shuffle,
   SkipBack,
@@ -68,6 +72,7 @@ import {
   queueFilesForUpload,
   queueLikeChange,
   removeTrackFromOffline,
+  reportDeviceStorageToServer,
   saveCatalogCache,
   saveQueuedSession,
   deleteQueuedSession,
@@ -92,7 +97,8 @@ import {
   apiFetch,
   apiUrl,
   discoverServerConnection,
-  getActiveConnectionLabel
+  getActiveConnectionLabel,
+  onAuthRequired
 } from './serverConnection';
 import { AlbumsView } from './components/AlbumsView';
 import { ArtistsView } from './components/ArtistsView';
@@ -105,11 +111,12 @@ import { QueueDrawer } from './components/QueueDrawer';
 import { SongRow } from './components/SongRow';
 import { SettingsView } from './components/SettingsView';
 import { TagEditorModal } from './components/TagEditorModal';
+import { TelegramView } from './components/TelegramView';
 import { ToastViewport, type ToastMessage } from './components/Toast';
 import { WrappedModal } from './components/WrappedModal';
 
-type TabKey = 'library' | 'artists' | 'dashboard' | 'settings';
-type SourceFilter = 'all' | 'offline' | 'telegram' | 'local';
+type TabKey = 'library' | 'artists' | 'telegram' | 'dashboard' | 'settings';
+type SourceFilter = 'all' | 'offline' | 'telegram' | 'local' | 'on_laptop' | 'cloud_only';
 
 const TRACK_SORTS = {
   manual: 'Default order',
@@ -238,6 +245,11 @@ export function App() {
   });
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
   const [connectionLabel, setConnectionLabel] = useState<string>(() => getActiveConnectionLabel());
+  const [authLocked, setAuthLocked] = useState(false);
+  const [authOfflineBypass, setAuthOfflineBypass] = useState(false);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
   const [search, setSearch] = useState('');
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [librarySubView, setLibrarySubView] = useState<'songs' | 'albums'>('songs');
@@ -306,6 +318,13 @@ export function App() {
   const playRequest = useRef(0);
   const queueCursor = useRef<number | null>(null);
   const [currentTrackId, setCurrentTrackId] = useState<number | null>(null);
+  const currentTrackIdRef = useRef<number | null>(null);
+  currentTrackIdRef.current = currentTrackId;
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const hadSwControllerRef = useRef<boolean>(
+    typeof navigator !== 'undefined' && 'serviceWorker' in navigator && Boolean(navigator.serviceWorker.controller)
+  );
+  const reloadingForUpdateRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -392,11 +411,63 @@ export function App() {
     setPendingLikes(new Map(likes.map((l) => [l.trackId, l.liked])));
   }, []);
 
+  useEffect(() => {
+    return onAuthRequired(() => {
+      setAuthLocked(true);
+    });
+  }, []);
+
+  const handlePasscodeLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!loginPassword) return;
+    setLoginBusy(true);
+    setLoginError(null);
+    try {
+      const res = await apiFetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: loginPassword })
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        setLoginError(json.error || 'Invalid password.');
+        return;
+      }
+      setAuthLocked(false);
+      setAuthOfflineBypass(false);
+      setLoginPassword('');
+      void loadLibrary();
+      setStatsRefreshCounter((count) => count + 1);
+    } catch {
+      setLoginError('Could not reach server.');
+    } finally {
+      setLoginBusy(false);
+    }
+  };
+
   const checkServerConnection = useCallback(async (): Promise<boolean> => {
     const info = await discoverServerConnection();
     offlineRef.current = !info.reachable;
     setIsOnline(info.reachable);
     setConnectionLabel(info.label);
+    if (info.reachable) {
+      try {
+        const res = await apiFetch('/api/auth/status', {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(3000)
+        });
+        if (res.ok) {
+          const auth = (await res.json()) as { authEnabled?: boolean; authenticated?: boolean };
+          if (auth.authEnabled && !auth.authenticated) {
+            setAuthLocked(true);
+            return false;
+          }
+          setAuthLocked(false);
+        }
+      } catch {
+        // leave current auth state unchanged on transient error
+      }
+    }
     return info.reachable;
   }, []);
 
@@ -440,6 +511,7 @@ export function App() {
         void syncAllCatalogCovers(coverNames);
       }
       await refreshOfflineState();
+      void reportDeviceStorageToServer();
     };
     const refresh = refreshChain.current.then(async () => {
       if (navigator.locks) await navigator.locks.request('pulsewrap-sync-library', update);
@@ -480,6 +552,27 @@ export function App() {
       setRefreshing(false);
     }
   };
+
+  useEffect(() => {
+    if (!('serviceWorker' in navigator)) return;
+    const onControllerChange = () => {
+      if (!hadSwControllerRef.current) {
+        hadSwControllerRef.current = true;
+        return;
+      }
+      const audio = audioRef.current;
+      if (!currentTrackIdRef.current && (!audio || audio.paused)) {
+        if (!reloadingForUpdateRef.current) {
+          reloadingForUpdateRef.current = true;
+          window.location.reload();
+        }
+      } else {
+        setUpdateAvailable(true);
+      }
+    };
+    navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+    return () => navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+  }, []);
 
   useEffect(() => {
     let syncingUploads = false;
@@ -1410,6 +1503,10 @@ export function App() {
       list = list.filter((t) => t.source_origin === 'telegram');
     } else if (sourceFilter === 'local') {
       list = list.filter((t) => t.source_origin === 'local' || t.source_origin === 'upload');
+    } else if (sourceFilter === 'on_laptop') {
+      list = list.filter((t) => Boolean(t.on_laptop));
+    } else if (sourceFilter === 'cloud_only') {
+      list = list.filter((t) => t.storage_provider === 's3' && !t.on_laptop);
     }
     if (search.trim()) {
       const q = search.toLowerCase();
@@ -1425,11 +1522,41 @@ export function App() {
     return [...list].sort((a, b) => trackComparators[trackSort](a, b) || nameOrder.compare(a.title, b.title));
   }, [availableTracks, catalog.playlists, genreFilter, offlineIds, search, selectedPlaylistId, sourceFilter, trackSort]);
 
+  const handleSaveTrackToLaptop = async (track: Track) => {
+    try {
+      const res = await apiFetch(`/api/tracks/${track.id}/save-to-laptop`, {
+        method: 'POST'
+      });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || 'Could not queue track for laptop.');
+      }
+      setCatalog((prev) => ({
+        ...prev,
+        tracks: prev.tracks.map((t) =>
+          t.id === track.id ? { ...t, laptop_pull_status: 'pending' } : t
+        )
+      }));
+      notify(
+        'success',
+        `Queued "${track.title}" — your laptop will pull it straight from ArvanCloud into ~/Music/PulseWrap!`
+      );
+    } catch (err) {
+      notify('error', (err as Error).message);
+    }
+  };
+
+  const hasCloudTracks = useMemo(
+    () => catalog.tracks.some((t) => t.storage_provider === 's3'),
+    [catalog.tracks]
+  );
+
   const handleToggleOfflineTrack = async (track: Track, e?: React.MouseEvent) => {
     e?.stopPropagation();
     if (offlineIds.has(track.id)) {
       await removeTrackFromOffline(track.id);
       await refreshOfflineState();
+      void reportDeviceStorageToServer(true);
       notify('info', `Removed "${track.title}" from offline storage`);
       return;
     }
@@ -1441,6 +1568,7 @@ export function App() {
     try {
       await downloadTrackWithMeta(track.id);
       await refreshOfflineState();
+      void reportDeviceStorageToServer(true);
       notify('success', `Saved "${track.title}" for offline listening`);
     } catch {
       notify('error', `Failed to cache "${track.title}"`);
@@ -1486,6 +1614,7 @@ export function App() {
       await refreshOfflineState();
     }
     setBatchProgress(null);
+    void reportDeviceStorageToServer(true);
     notify('success', `Saved ${succeeded} ${succeeded === 1 ? 'song' : 'songs'} offline!`);
   };
 
@@ -2009,6 +2138,14 @@ export function App() {
               )}
             </button>
             <button
+              onClick={() => setTab('telegram')}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                tab === 'telegram' ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              <CloudDownload className="w-3.5 h-3.5" /> Download
+            </button>
+            <button
               onClick={() => setTab('dashboard')}
               className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer ${
                 tab === 'dashboard' ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-400 hover:text-white'
@@ -2026,28 +2163,40 @@ export function App() {
             </button>
           </nav>
 
-          {/* Compact Status Pill */}
-          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 text-[11px] font-medium shrink-0">
-            <span
-              className={`w-2 h-2 rounded-full ${
-                isOnline ? 'bg-emerald-400' : 'bg-cyan-400'
-              }`}
-            />
-            <span className="text-zinc-300">{isOnline ? connectionLabel : 'Offline'}</span>
-            {offlineSummary.count > 0 && (
-              <span className="text-zinc-400">
-                • {offlineSummary.count}
-                <span className="hidden sm:inline"> ({formatBytes(offlineSummary.totalBytes)})</span>
-              </span>
+          {/* Compact Status Pill & Update Ready Button */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {updateAvailable && (
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500 text-zinc-950 text-[11px] font-bold hover:bg-emerald-400 active:scale-95 transition cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Update Ready</span>
+              </button>
             )}
-            {pendingReceipts > 0 && (
-              <span className="text-amber-400">• {pendingReceipts}q</span>
-            )}
-            {pendingUploads > 0 && (
-              <span className="text-emerald-300" title="Queued uploads waiting for home Wi-Fi">
-                • ↑{pendingUploads}
-              </span>
-            )}
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900/90 border border-zinc-800 text-[11px] font-medium shrink-0">
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isOnline ? 'bg-emerald-400' : 'bg-cyan-400'
+                }`}
+              />
+              <span className="text-zinc-300">{isOnline ? connectionLabel : 'Offline'}</span>
+              {offlineSummary.count > 0 && (
+                <span className="text-zinc-400">
+                  • {offlineSummary.count}
+                  <span className="hidden sm:inline"> ({formatBytes(offlineSummary.totalBytes)})</span>
+                </span>
+              )}
+              {pendingReceipts > 0 && (
+                <span className="text-amber-400">• {pendingReceipts}q</span>
+              )}
+              {pendingUploads > 0 && (
+                <span className="text-emerald-300" title="Queued uploads waiting for home Wi-Fi">
+                  • ↑{pendingUploads}
+                </span>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -2142,6 +2291,7 @@ export function App() {
             {librarySubView === 'albums' ? (
               <AlbumsView
                 tracks={availableTracks}
+                artists={catalog.artists}
                 currentTrackId={currentTrackId}
                 isPlaying={isPlaying}
                 offlineIds={offlineIds}
@@ -2149,6 +2299,12 @@ export function App() {
                 onOpenTrackMenu={openTrackMenu}
                 onQueueTrack={enqueueNext}
                 onDownloadAlbum={(albumTracks) => void handleDownloadVisibleOffline(albumTracks)}
+                onSelectArtist={(artistId) => {
+                  setSelectedArtistId(artistId);
+                  setTab('artists');
+                }}
+                onLibraryChanged={() => void loadLibrary()}
+                onNotify={notify}
               />
             ) : (
             <>
@@ -2236,6 +2392,18 @@ export function App() {
                   { key: 'offline', label: `Offline (${offlineSummary.count})` },
                   ...(telegramCount > 0
                     ? [{ key: 'telegram' as SourceFilter, label: `Telegram (${telegramCount})` }]
+                    : []),
+                  ...(hasCloudTracks
+                    ? [
+                        {
+                          key: 'on_laptop' as SourceFilter,
+                          label: `On Laptop (${availableTracks.filter((t) => Boolean(t.on_laptop)).length})`
+                        },
+                        {
+                          key: 'cloud_only' as SourceFilter,
+                          label: `Cloud Only (${availableTracks.filter((t) => t.storage_provider === 's3' && !t.on_laptop).length})`
+                        }
+                      ]
                     : []),
                   {
                     key: 'local',
@@ -2845,6 +3013,30 @@ export function App() {
                               TG
                             </span>
                           )}
+                          {track.laptop_pull_status === 'pending' || track.laptop_pull_status === 'downloading' ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-indigo-500/15 text-indigo-300 text-[10px] font-semibold shrink-0"
+                              title="Queued to download to your laptop"
+                            >
+                              <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                              Laptop
+                            </span>
+                          ) : hasCloudTracks && track.on_laptop ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-zinc-800/90 text-emerald-300 border border-emerald-500/20 text-[10px] font-semibold shrink-0"
+                              title="Stored locally on your laptop"
+                            >
+                              <Laptop className="w-2.5 h-2.5" />
+                              PC
+                            </span>
+                          ) : track.storage_provider === 's3' && !track.on_laptop ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-sky-500/10 text-sky-300 border border-sky-500/20 text-[10px] font-semibold shrink-0"
+                              title="Cloud-only (streams from ArvanCloud S3)"
+                            >
+                              <Cloud className="w-2.5 h-2.5" />
+                            </span>
+                          ) : null}
                         </div>
 
                         <div className="flex items-center gap-1.5 text-xs text-zinc-400 min-w-0 mt-0.5">
@@ -2970,6 +3162,14 @@ export function App() {
             onOpenTrackMenu={openTrackMenu}
             onQueueTrack={enqueueNext}
             onAssignArtist={(track) => setAssigningArtistTrack(track)}
+            onDownloadAlbum={(albumTracks) => void handleDownloadVisibleOffline(albumTracks)}
+            onLibraryChanged={() => void loadLibrary()}
+            onNotify={notify}
+          />
+        )}
+
+        {tab === 'telegram' && (
+          <TelegramView
             onLibraryChanged={() => void loadLibrary()}
             onNotify={notify}
           />
@@ -3010,6 +3210,10 @@ export function App() {
               return syncAllCatalogCovers(names);
             }}
             onNotify={notify}
+            onSignedOut={() => {
+              setAuthOfflineBypass(false);
+              setAuthLocked(true);
+            }}
           />
         )}
       </main>
@@ -3220,48 +3424,58 @@ export function App() {
 
       {/* Dedicated Mobile iOS Bottom Tab Bar (md:hidden) */}
       <nav className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-zinc-950/92 backdrop-blur-2xl border-t border-zinc-900 pb-safe">
-        <div className="grid grid-cols-4 h-14 px-2">
+        <div className="grid grid-cols-5 h-14 px-1">
           <button
             onClick={() => setTab('library')}
-            className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition cursor-pointer ${
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition cursor-pointer min-w-0 ${
               tab === 'library' ? 'text-emerald-400' : 'text-zinc-500'
             }`}
           >
             <Library className="w-5 h-5" />
-            <span>Library</span>
+            <span className="truncate">Library</span>
           </button>
 
           <button
             onClick={() => setTab('artists')}
-            className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition cursor-pointer ${
+            className={`relative flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition cursor-pointer min-w-0 ${
               tab === 'artists' ? 'text-emerald-400' : 'text-zinc-500'
             }`}
           >
             <Users className="w-5 h-5" />
-            <span>Artists</span>
+            <span className="truncate">Artists</span>
             {unassignedCount > 0 && (
-              <span className="absolute top-1.5 right-4 w-2 h-2 rounded-full bg-amber-400" />
+              <span className="absolute top-1.5 right-3 w-2 h-2 rounded-full bg-amber-400" />
             )}
           </button>
 
           <button
+            onClick={() => setTab('telegram')}
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition cursor-pointer min-w-0 ${
+              tab === 'telegram' ? 'text-emerald-400' : 'text-zinc-500'
+            }`}
+          >
+            <CloudDownload className="w-5 h-5" />
+            <span className="truncate">Download</span>
+          </button>
+
+          <button
             onClick={() => setTab('dashboard')}
-            className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition cursor-pointer ${
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition cursor-pointer min-w-0 ${
               tab === 'dashboard' ? 'text-emerald-400' : 'text-zinc-500'
             }`}
           >
             <BarChart3 className="w-5 h-5" />
-            <span>Monitor</span>
+            <span className="truncate">Monitor</span>
           </button>
 
           <button
             onClick={() => setTab('settings')}
-            className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition cursor-pointer ${
+            className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition cursor-pointer min-w-0 ${
               tab === 'settings' ? 'text-emerald-400' : 'text-zinc-500'
             }`}
           >
             <Settings className="w-5 h-5" />
-            <span>Setup</span>
+            <span className="truncate">Setup</span>
           </button>
         </div>
       </nav>
@@ -3466,41 +3680,48 @@ export function App() {
                       )}
                     </div>
                     <div className="flex items-center gap-2 mt-0.5 min-w-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (currentTrack.artist_name.toLowerCase() === 'unknown artist') {
-                            setAssigningArtistTrack(currentTrack);
-                          } else {
-                            setNowPlayingExpanded(false);
-                            setSelectedArtistId(currentTrack.artist_id);
-                            setTab('artists');
-                          }
-                        }}
-                        className={`text-sm truncate transition cursor-pointer ${
-                          currentTrack.artist_name.toLowerCase() === 'unknown artist'
-                            ? 'text-amber-300 hover:text-amber-200 underline decoration-dotted'
-                            : 'text-zinc-400 hover:text-emerald-300'
-                        }`}
-                        title={
-                          currentTrack.artist_name.toLowerCase() === 'unknown artist'
-                            ? 'Tap to assign artist'
-                            : 'Open artist page'
-                        }
-                      >
-                        {currentTrack.artist_name.toLowerCase() === 'unknown artist'
-                          ? 'Unknown Artist — Tap to assign'
-                          : currentTrack.artist_name}
-                      </button>
-                      {currentTrack.artist_name.toLowerCase() !== 'unknown artist' && (
+                      {currentTrack.artist_name.toLowerCase() === 'unknown artist' ? (
                         <button
                           type="button"
                           onClick={() => setAssigningArtistTrack(currentTrack)}
-                          className="p-1 rounded-lg text-zinc-500 hover:text-white cursor-pointer shrink-0"
-                          title="Change artist"
+                          className="text-sm truncate transition cursor-pointer text-amber-300 hover:text-amber-200 underline decoration-dotted"
+                          title="Tap to assign artist"
                         >
-                          <UserPlus className="w-3.5 h-3.5" />
+                          Unknown Artist — Tap to assign
                         </button>
+                      ) : (
+                        <>
+                          <div className="text-sm text-zinc-400 truncate min-w-0">
+                            {(currentTrack.artists?.length
+                              ? currentTrack.artists
+                              : [{ id: currentTrack.artist_id, name: currentTrack.artist_name }]
+                            ).map((ar, idx, arr) => (
+                              <React.Fragment key={ar.id}>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setNowPlayingExpanded(false);
+                                    setSelectedArtistId(ar.id);
+                                    setTab('artists');
+                                  }}
+                                  className="hover:text-emerald-300 transition cursor-pointer"
+                                  title={`Open ${ar.name} profile`}
+                                >
+                                  {ar.name}
+                                </button>
+                                {idx < arr.length - 1 && <span className="text-zinc-500">, </span>}
+                              </React.Fragment>
+                            ))}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setAssigningArtistTrack(currentTrack)}
+                            className="p-1 rounded-lg text-zinc-500 hover:text-white cursor-pointer shrink-0"
+                            title="Change artist"
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -4017,6 +4238,35 @@ export function App() {
                     </button>
                   )}
 
+                  {Boolean(actionTrack.playable) && !actionTrack.on_laptop && (
+                    <button
+                      onClick={() => {
+                        void handleSaveTrackToLaptop(actionTrack);
+                        setActionTrack(null);
+                      }}
+                      className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                    >
+                      <Laptop className="w-4 h-4 text-indigo-400 shrink-0" />
+                      <span>
+                        {actionTrack.laptop_pull_status
+                          ? 'Queued for Laptop Download...'
+                          : 'Save to Laptop (~/Music)'}
+                      </span>
+                    </button>
+                  )}
+
+                  {Boolean(actionTrack.playable) && (
+                    <a
+                      href={apiUrl(`/api/stream/${actionTrack.id}`)}
+                      download
+                      onClick={() => setActionTrack(null)}
+                      className="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm text-zinc-200 hover:bg-zinc-800 transition cursor-pointer"
+                    >
+                      <Download className="w-4 h-4 text-zinc-400 shrink-0" />
+                      <span>Download Audio File</span>
+                    </a>
+                  )}
+
                   <button
                     onClick={() => {
                       const t = actionTrack;
@@ -4278,6 +4528,57 @@ export function App() {
             }
           }}
         />
+      )}
+
+      {/* Optional Single-User VPS Passcode Lock Overlay */}
+      {authLocked && !authOfflineBypass && (
+        <div className="fixed inset-0 z-[100] bg-zinc-950/95 backdrop-blur-2xl flex items-center justify-center p-4">
+          <form
+            onSubmit={(e) => void handlePasscodeLogin(e)}
+            className="w-full max-w-sm rounded-3xl bg-zinc-900/90 border border-zinc-800 p-6 space-y-5 shadow-2xl"
+          >
+            <div className="flex flex-col items-center text-center gap-2">
+              <div className="w-12 h-12 rounded-2xl bg-indigo-500/15 border border-indigo-500/30 flex items-center justify-center">
+                <Lock className="w-5 h-5 text-indigo-400" />
+              </div>
+              <h2 className="text-lg font-bold text-white">PulseWrap Locked</h2>
+              <p className="text-xs text-zinc-400">
+                Enter your passcode to access your cloud music library.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <input
+                type="password"
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+                placeholder="Passcode / Password"
+                autoFocus
+                autoComplete="current-password"
+                className="w-full px-4 py-3 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white focus:outline-none focus:border-indigo-500"
+              />
+              {loginError && (
+                <p className="text-xs text-rose-400">{loginError}</p>
+              )}
+            </div>
+            <button
+              type="submit"
+              disabled={loginBusy || !loginPassword}
+              className="w-full py-3 rounded-xl bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-white font-semibold text-sm flex items-center justify-center gap-2 transition cursor-pointer"
+            >
+              {loginBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+              Unlock PulseWrap
+            </button>
+            {offlineIds.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setAuthOfflineBypass(true)}
+                className="w-full py-2.5 rounded-xl bg-zinc-800/80 hover:bg-zinc-800 text-zinc-300 text-xs font-medium transition cursor-pointer"
+              >
+                Continue in Offline Mode ({offlineIds.size} saved songs)
+              </button>
+            )}
+          </form>
+        </div>
       )}
     </div>
   );

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { DEFAULT_MPRIS_ALLOWED_PLAYERS } from './mpris-filter.js';
 
 export interface AppSettings {
   musicDir: string;
@@ -13,16 +14,39 @@ export interface AppSettings {
   enableOnlineEnrichment: boolean;
   annualWrappedMonth: number; // 1-12
   annualWrappedDay: number;   // 1-31
+  mprisAllowedPlayers: string[];
+  mprisIgnoreUnknownArtist: boolean;
+  mprisIgnoreVideoFiles: boolean;
+  disableLocalWatcher: boolean;
+  s3Enabled: boolean;
+  s3Endpoint: string;
+  s3Region: string;
+  s3Bucket: string;
+  s3AccessKeyId: string;
+  s3SecretAccessKey: string;
+  s3ForcePathStyle: boolean;
+  s3PublicBaseUrl: string;
+  s3StreamMode: 'redirect' | 'proxy';
+  s3ProxyCacheMaxMb: number;
+  s3DeleteLocalAfterUpload: boolean;
+  s3AutoBackupEnabled: boolean;
+  s3LastBackupAt: string;
+  authEnabled: boolean;
+  authPasswordHash: string;
+  authApiToken: string;
+  authSessionSecret: string;
 }
 
 export const PROJECT_ROOT = path.resolve(import.meta.dirname, '../..');
 export const DATA_DIR = path.join(PROJECT_ROOT, 'data');
 export const COVERS_DIR = path.join(DATA_DIR, 'covers');
 export const CERTS_DIR = path.join(DATA_DIR, 'certs');
+export const STREAM_CACHE_DIR = path.join(DATA_DIR, 'stream-cache');
+export const STAGING_DIR = path.join(DATA_DIR, 'staging');
 export const SETTINGS_PATH = path.join(DATA_DIR, 'settings.json');
 export const DB_PATH = path.join(DATA_DIR, 'pulsewrap.db');
 
-for (const dir of [DATA_DIR, COVERS_DIR, CERTS_DIR]) {
+for (const dir of [DATA_DIR, COVERS_DIR, CERTS_DIR, STREAM_CACHE_DIR, STAGING_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -36,7 +60,30 @@ const DEFAULT_SETTINGS: AppSettings = {
   telegramProxyUrl: process.env.TELEGRAM_PROXY_URL || '',
   enableOnlineEnrichment: true,
   annualWrappedMonth: 12,
-  annualWrappedDay: 1
+  annualWrappedDay: 1,
+  mprisAllowedPlayers: [...DEFAULT_MPRIS_ALLOWED_PLAYERS],
+  mprisIgnoreUnknownArtist: true,
+  mprisIgnoreVideoFiles: true,
+  disableLocalWatcher: process.env.PULSEWRAP_DISABLE_WATCHER === '1',
+  s3Enabled:
+    process.env.S3_ENABLED === '1' ||
+    Boolean(process.env.S3_BUCKET && process.env.S3_ACCESS_KEY_ID),
+  s3Endpoint: process.env.S3_ENDPOINT || 'https://s3.ir-central1.arvanstorage.ir',
+  s3Region: process.env.S3_REGION || 'ir-central1',
+  s3Bucket: process.env.S3_BUCKET || '',
+  s3AccessKeyId: process.env.S3_ACCESS_KEY_ID || '',
+  s3SecretAccessKey: process.env.S3_SECRET_ACCESS_KEY || '',
+  s3ForcePathStyle: process.env.S3_FORCE_PATH_STYLE !== '0',
+  s3PublicBaseUrl: process.env.S3_PUBLIC_BASE_URL || '',
+  s3StreamMode: process.env.S3_STREAM_MODE === 'proxy' ? 'proxy' : 'redirect',
+  s3ProxyCacheMaxMb: Number(process.env.S3_PROXY_CACHE_MAX_MB ?? 512),
+  s3DeleteLocalAfterUpload: process.env.S3_DELETE_LOCAL_AFTER_UPLOAD !== '0',
+  s3AutoBackupEnabled: process.env.S3_AUTO_BACKUP_ENABLED !== '0',
+  s3LastBackupAt: '',
+  authEnabled: Boolean(process.env.PULSEWRAP_PASSWORD),
+  authPasswordHash: '',
+  authApiToken: process.env.PULSEWRAP_API_TOKEN || '',
+  authSessionSecret: ''
 };
 
 export function loadSettings(): AppSettings {

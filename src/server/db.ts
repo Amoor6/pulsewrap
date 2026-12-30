@@ -71,17 +71,70 @@ db.exec(`
     PRIMARY KEY (playlist_id, track_id)
   );
 
+  CREATE TABLE IF NOT EXISTS telegram_imported_files (
+    file_unique_id TEXT PRIMARY KEY,
+    track_id INTEGER REFERENCES tracks(id) ON DELETE SET NULL,
+    file_name TEXT,
+    imported_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS track_artists (
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    artist_id INTEGER NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (track_id, artist_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS track_album_artists (
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    artist_id INTEGER NOT NULL REFERENCES artists(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (track_id, artist_id)
+  );
+
   CREATE INDEX IF NOT EXISTS idx_tracks_artist ON tracks(artist_id);
   CREATE INDEX IF NOT EXISTS idx_tracks_hash ON tracks(file_hash);
+  CREATE INDEX IF NOT EXISTS idx_track_artists_artist ON track_artists(artist_id);
+  CREATE INDEX IF NOT EXISTS idx_track_album_artists_artist ON track_album_artists(artist_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_started ON play_sessions(started_at);
   CREATE INDEX IF NOT EXISTS idx_sessions_track ON play_sessions(track_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_device ON play_sessions(device_id);
+
+  CREATE TABLE IF NOT EXISTS device_local_tracks (
+    device_id TEXT NOT NULL,
+    file_hash TEXT NOT NULL,
+    local_path TEXT,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (device_id, file_hash)
+  );
+  CREATE INDEX IF NOT EXISTS idx_device_local_hash ON device_local_tracks(file_hash);
+
+  CREATE TABLE IF NOT EXISTS laptop_pull_queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+    target_device_id TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_laptop_pull_status ON laptop_pull_queue(status);
 `);
 
 // Safe incremental schema migrations
 const trackCols = new Set(
   (db.prepare('PRAGMA table_info(tracks)').all() as Array<{ name: string }>).map((c) => c.name)
 );
+if (!trackCols.has('storage_provider')) {
+  db.exec("ALTER TABLE tracks ADD COLUMN storage_provider TEXT NOT NULL DEFAULT 'local'");
+}
+if (!trackCols.has('storage_key')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN storage_key TEXT');
+}
+if (!trackCols.has('storage_mime')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN storage_mime TEXT');
+}
+db.exec('CREATE INDEX IF NOT EXISTS idx_tracks_storage_key ON tracks(storage_key)');
 if (!trackCols.has('lyrics_plain')) {
   db.exec('ALTER TABLE tracks ADD COLUMN lyrics_plain TEXT');
 }
@@ -109,6 +162,28 @@ if (!trackCols.has('disc_number')) {
 if (!trackCols.has('lyrics_offset_ms')) {
   db.exec('ALTER TABLE tracks ADD COLUMN lyrics_offset_ms INTEGER NOT NULL DEFAULT 0');
 }
+if (!trackCols.has('album_artist')) {
+  db.exec('ALTER TABLE tracks ADD COLUMN album_artist TEXT');
+}
+
+const deviceCols = new Set(
+  (db.prepare('PRAGMA table_info(devices)').all() as Array<{ name: string }>).map((c) => c.name)
+);
+if (!deviceCols.has('offline_track_count')) {
+  db.exec('ALTER TABLE devices ADD COLUMN offline_track_count INTEGER NOT NULL DEFAULT 0');
+}
+if (!deviceCols.has('offline_audio_bytes')) {
+  db.exec('ALTER TABLE devices ADD COLUMN offline_audio_bytes INTEGER NOT NULL DEFAULT 0');
+}
+if (!deviceCols.has('offline_cover_bytes')) {
+  db.exec('ALTER TABLE devices ADD COLUMN offline_cover_bytes INTEGER NOT NULL DEFAULT 0');
+}
+if (!deviceCols.has('offline_lyrics_count')) {
+  db.exec('ALTER TABLE devices ADD COLUMN offline_lyrics_count INTEGER NOT NULL DEFAULT 0');
+}
+if (!deviceCols.has('storage_reported_at')) {
+  db.exec('ALTER TABLE devices ADD COLUMN storage_reported_at TEXT');
+}
 
 const playlistCols = new Set(
   (db.prepare('PRAGMA table_info(playlists)').all() as Array<{ name: string }>).map((c) => c.name)
@@ -116,6 +191,21 @@ const playlistCols = new Set(
 if (!playlistCols.has('cover_path')) {
   db.exec('ALTER TABLE playlists ADD COLUMN cover_path TEXT');
 }
+
+// Idempotent backfill for track_artists & track_album_artists
+db.exec(`
+  INSERT OR IGNORE INTO track_artists (track_id, artist_id, position)
+  SELECT id, artist_id, 0
+  FROM tracks
+  WHERE id NOT IN (SELECT DISTINCT track_id FROM track_artists);
+
+  INSERT OR IGNORE INTO track_album_artists (track_id, artist_id, position)
+  SELECT ta.track_id, ta.artist_id, ta.position
+  FROM track_artists ta
+  JOIN tracks t ON t.id = ta.track_id
+  WHERE t.album IS NOT NULL AND TRIM(t.album) != ''
+    AND ta.track_id NOT IN (SELECT DISTINCT track_id FROM track_album_artists);
+`);
 
 export function ensureDevice(id: string, nickname: string, platform: string): void {
   const stmt = db.prepare(`
@@ -127,4 +217,33 @@ export function ensureDevice(id: string, nickname: string, platform: string): vo
       last_synced_at = CURRENT_TIMESTAMP
   `);
   stmt.run(id, nickname || 'My Device', platform || 'Web');
+}
+
+export function updateDeviceStorage(
+  id: string,
+  nickname: string,
+  platform: string,
+  storage: {
+    audioCount: number;
+    audioBytes: number;
+    coverBytes: number;
+    lyricsCount: number;
+  }
+): void {
+  ensureDevice(id, nickname, platform);
+  db.prepare(`
+    UPDATE devices SET
+      offline_track_count = ?,
+      offline_audio_bytes = ?,
+      offline_cover_bytes = ?,
+      offline_lyrics_count = ?,
+      storage_reported_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(
+    Math.max(0, Math.round(storage.audioCount || 0)),
+    Math.max(0, Math.round(storage.audioBytes || 0)),
+    Math.max(0, Math.round(storage.coverBytes || 0)),
+    Math.max(0, Math.round(storage.lyricsCount || 0)),
+    id
+  );
 }

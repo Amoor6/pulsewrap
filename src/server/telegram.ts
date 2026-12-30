@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import https from 'node:https';
 import type { Agent } from 'node:http';
-import { SocksProxyAgent } from 'socks-proxy-agent';
-import { HttpsProxyAgent } from 'https-proxy-agent';
-import { loadSettings } from './config.js';
-import { indexAudioFile } from './metadata.js';
+import { DATA_DIR, STAGING_DIR, loadSettings } from './config.js';
+import { computeFileHash, indexAudioFile, resolveUniqueFilePath } from './metadata.js';
+import { createProxyAgent } from './net.js';
+import { isS3Configured } from './s3.js';
 import { db } from './db.js';
 
 export interface TelegramStatus {
@@ -26,17 +26,34 @@ const state: TelegramStatus = {
   downloadedCount: 0
 };
 
-let pollGeneration = 0;
-let updateOffset = 0;
+const TELEGRAM_STATE_PATH = path.join(DATA_DIR, 'telegram-state.json');
 
-function createProxyAgent(proxyUrl: string): Agent | undefined {
-  const trimmed = proxyUrl.trim();
-  if (!trimmed) return undefined;
-  if (trimmed.startsWith('socks')) {
-    return new SocksProxyAgent(trimmed);
+function loadUpdateOffset(): number {
+  try {
+    if (fs.existsSync(TELEGRAM_STATE_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(TELEGRAM_STATE_PATH, 'utf8')) as {
+        updateOffset?: unknown;
+      };
+      if (typeof raw.updateOffset === 'number' && Number.isInteger(raw.updateOffset) && raw.updateOffset >= 0) {
+        return raw.updateOffset;
+      }
+    }
+  } catch {
+    // ignore corrupt state file
   }
-  return new HttpsProxyAgent(trimmed);
+  return 0;
 }
+
+function saveUpdateOffset(offset: number): void {
+  try {
+    fs.writeFileSync(TELEGRAM_STATE_PATH, JSON.stringify({ updateOffset: offset }), 'utf8');
+  } catch {
+    // ignore write errors
+  }
+}
+
+let pollGeneration = 0;
+let updateOffset = loadUpdateOffset();
 
 function tgApiRequest<T>(
   token: string,
@@ -92,38 +109,61 @@ function tgApiRequest<T>(
 function downloadTelegramFile(
   token: string,
   remoteFilePath: string,
-  destPath: string,
+  tmpPath: string,
   agent?: Agent
 ): Promise<void> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let out: fs.WriteStream | null = null;
+    const cleanup = () => {
+      try {
+        out?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+    };
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+
     const req = https.get(
       {
         hostname: 'api.telegram.org',
         path: `/file/bot${token}/${remoteFilePath}`,
         agent,
-        timeout: 60000
+        timeout: 120000
       },
       (res) => {
         if (res.statusCode !== 200) {
-          reject(new Error(`Download HTTP ${res.statusCode}`));
+          res.resume();
+          fail(new Error(`Download HTTP ${res.statusCode}`));
           return;
         }
-        const tmpPath = `${destPath}.part`;
-        const out = fs.createWriteStream(tmpPath);
-        res.pipe(out);
+        out = fs.createWriteStream(tmpPath);
         out.on('finish', () => {
-          out.close();
-          fs.renameSync(tmpPath, destPath);
-          resolve();
+          out?.close(() => succeed());
         });
-        out.on('error', (err) => {
-          fs.rmSync(tmpPath, { force: true });
-          reject(err);
-        });
+        out.on('error', fail);
+        res.on('error', fail);
+        res.on('aborted', () => fail(new Error('File download aborted')));
+        res.pipe(out);
       }
     );
     req.on('timeout', () => req.destroy(new Error('File download timeout')));
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 
@@ -166,13 +206,17 @@ function sanitizeFilename(input: string): string {
 async function handleIncomingMessage(
   token: string,
   agent: Agent | undefined,
-  msg: NonNullable<TgUpdate['message']>
+  msg: NonNullable<TgUpdate['message']>,
+  isChannelPost: boolean
 ): Promise<void> {
   const settings = loadSettings();
   const senderId = String(msg.from?.id || msg.chat.id);
-  const allowed = settings.telegramAllowedUserId.trim();
+  const allowedIds = settings.telegramAllowedUserId
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
 
-  if (allowed && senderId !== allowed) {
+  if (allowedIds.length > 0 && !allowedIds.includes(senderId)) {
     return;
   }
 
@@ -189,6 +233,7 @@ async function handleIncomingMessage(
   }
 
   if (!media) {
+    if (isChannelPost) return;
     await tgApiRequest(
       token,
       'sendMessage',
@@ -238,21 +283,44 @@ async function handleIncomingMessage(
     baseName = `Telegram_${media.file_unique_id}${extFromRemote}`;
   }
 
-  const tgDir = path.join(settings.musicDir, 'Telegram');
+  const useS3Staging = isS3Configured(settings) && settings.s3DeleteLocalAfterUpload;
+  const tgDir = useS3Staging ? STAGING_DIR : path.join(settings.musicDir, 'Telegram');
   fs.mkdirSync(tgDir, { recursive: true });
-  let destPath = path.join(tgDir, sanitizeFilename(baseName));
-  if (!path.extname(destPath)) {
-    destPath += extFromRemote;
+  let desiredName = sanitizeFilename(baseName) || `Telegram_${media.file_unique_id}${extFromRemote}`;
+  if (!path.extname(desiredName)) {
+    desiredName += extFromRemote;
   }
 
-  if (!fs.existsSync(destPath)) {
-    await downloadTelegramFile(token, fileInfo.file_path, destPath, agent);
+  // Hidden temp file so chokidar ignores it while downloading
+  const tmpPath = path.join(tgDir, `.tg-${sanitizeFilename(media.file_unique_id)}-${Date.now()}.part`);
+  await downloadTelegramFile(token, fileInfo.file_path, tmpPath, agent);
+
+  let trackId: number | null = null;
+  let savedLabel = desiredName;
+  try {
+    const { hash } = computeFileHash(tmpPath);
+    const existing = db
+      .prepare('SELECT id, file_path, storage_key FROM tracks WHERE file_hash = ? LIMIT 1')
+      .get(hash) as { id: number; file_path: string | null; storage_key: string | null } | undefined;
+
+    if (existing && (existing.storage_key || (existing.file_path && fs.existsSync(existing.file_path)))) {
+      fs.rmSync(tmpPath, { force: true });
+      trackId = existing.id;
+      savedLabel = existing.file_path ? path.basename(existing.file_path) : desiredName;
+    } else {
+      const destPath = resolveUniqueFilePath(tgDir, desiredName);
+      fs.renameSync(tmpPath, destPath);
+      trackId = await indexAudioFile(destPath, 'telegram', { allowS3Offload: isS3Configured(settings) });
+      savedLabel = path.basename(destPath);
+    }
+  } catch (err) {
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
   }
 
-  const trackId = await indexAudioFile(destPath, 'telegram');
   state.downloadedCount++;
 
-  let summary = path.basename(destPath);
+  let summary = savedLabel;
   if (trackId) {
     const row = db
       .prepare(
@@ -346,9 +414,11 @@ export function restartTelegramBot(): void {
 
         for (const upd of updates) {
           updateOffset = upd.update_id + 1;
+          saveUpdateOffset(updateOffset);
+          const isChannelPost = !upd.message && Boolean(upd.channel_post);
           const msg = upd.message || (upd.channel_post as TgUpdate['message']);
           if (msg) {
-            await handleIncomingMessage(activeToken, agent, msg).catch((err) => {
+            await handleIncomingMessage(activeToken, agent, msg, isChannelPost).catch((err) => {
               console.error('[telegram] Failed processing message:', err);
             });
           }

@@ -4,6 +4,19 @@ import crypto from 'node:crypto';
 import { parseFile } from 'music-metadata';
 import { db } from './db.js';
 import { COVERS_DIR, loadSettings } from './config.js';
+import { proxyFetchBuffer, proxyFetchJson } from './net.js';
+import { isS3Configured, offloadTrackToS3 } from './s3.js';
+
+const AUDIO_MIME_BY_EXT: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.flac': 'audio/flac',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/opus',
+  '.wav': 'audio/wav',
+  '.webm': 'audio/webm'
+};
 
 export function normalizeKey(input: string): string {
   return input
@@ -55,17 +68,113 @@ export function parseFilenameFallback(filePath: string): { artist: string; title
   };
 }
 
-export function splitPrimaryArtist(rawArtist: string): string {
-  const cleaned = cleanText(rawArtist);
-  if (!cleaned) return 'Unknown Artist';
-  // Keep primary artist clean if feat. is tacked onto artist tag
-  const parts = cleaned.split(/\s+(?:feat\.?|ft\.?|featuring)\s+/i);
-  return parts[0].trim() || cleaned;
+export interface ArtistRef {
+  id: number;
+  name: string;
 }
 
-export function findOrCreateArtist(rawName: string): number {
-  const primary = splitPrimaryArtist(rawName);
-  const norm = normalizeKey(primary) || 'unknown artist';
+const PROTECTED_ARTIST_NAMES: string[] = [
+  'Crosby, Stills, Nash & Young',
+  'Bruce Springsteen & The E Street Band',
+  'Frankie Valli & The Four Seasons',
+  'Edward Sharpe & The Magnetic Zeros',
+  'Smokey Robinson & The Miracles',
+  'Tom Petty & The Heartbreakers',
+  'Diana Ross & The Supremes',
+  'Gladys Knight & The Pips',
+  'Bob Marley & The Wailers',
+  'Prince & The Revolution',
+  'Martha & The Vandellas',
+  'Nick Cave & The Bad Seeds',
+  'Siouxsie & The Banshees',
+  'Huey Lewis & The News',
+  'Florence + The Machine',
+  'Florence & The Machine',
+  'Echo & The Bunnymen',
+  'Daryl Hall & John Oates',
+  'Sly & The Family Stone',
+  'KC & The Sunshine Band',
+  'Crosby, Stills & Nash',
+  'Blood, Sweat & Tears',
+  'Emerson, Lake & Palmer',
+  'Peter, Paul and Mary',
+  'Peter, Bjorn and John',
+  'Earth, Wind & Fire',
+  'Tyler, The Creator',
+  'Simon & Garfunkel',
+  'Hootie & The Blowfish',
+  'Angus & Julia Stone',
+  'Belle & Sebastian',
+  'Above & Beyond',
+  'Mumford & Sons',
+  'Chase & Status',
+  'Kool & The Gang',
+  'Guns N\' Roses',
+  'Hall & Oates',
+  'Ike & Tina Turner',
+  'Brooks & Dunn',
+  'Of Mice & Men',
+  'Tegan & Sara',
+  'Sonny & Cher',
+  'Iron & Wine',
+  'She & Him',
+  'AC/DC'
+];
+
+function escapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function splitArtistNames(rawInput: string | string[]): string[] {
+  const inputs = Array.isArray(rawInput) ? rawInput : [rawInput];
+  const results: string[] = [];
+  const seen = new Set<string>();
+
+  const sortedProtected = [...PROTECTED_ARTIST_NAMES].sort((a, b) => b.length - a.length);
+
+  for (const item of inputs) {
+    if (!item || typeof item !== 'string') continue;
+    let working = item;
+    const tokenMap = new Map<string, string>();
+    let tokenIdx = 0;
+
+    for (const protectedName of sortedProtected) {
+      const re = new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(protectedName)}(?![\\p{L}\\p{N}])`, 'giu');
+      working = working.replace(re, (match) => {
+        const token = `__PWPROT${tokenIdx++}__`;
+        tokenMap.set(token, protectedName || match);
+        return token;
+      });
+    }
+
+    const parts = working
+      .split(/\s+(?:feat\.?|ft\.?|featuring)\s+|\s*;\s*|\s*,\s*|\s+&\s+|\s+\+\s+|\s+[×x]\s+|\s*\/\s+|\s+\/\s*/i);
+
+    for (let piece of parts) {
+      for (const [token, original] of tokenMap.entries()) {
+        if (piece.includes(token)) {
+          piece = piece.split(token).join(original);
+        }
+      }
+      const cleaned = cleanText(piece);
+      if (!cleaned) continue;
+      const norm = normalizeKey(cleaned);
+      if (!norm || seen.has(norm)) continue;
+      seen.add(norm);
+      results.push(cleaned);
+    }
+  }
+
+  return results.length ? results : ['Unknown Artist'];
+}
+
+export function splitPrimaryArtist(rawArtist: string): string {
+  return splitArtistNames(rawArtist)[0] || 'Unknown Artist';
+}
+
+export function findOrCreateArtist(singleName: string): number {
+  const cleaned = cleanText(singleName) || singleName.trim() || 'Unknown Artist';
+  const norm = normalizeKey(cleaned) || 'unknown artist';
 
   const existing = db
     .prepare('SELECT id FROM artists WHERE normalized_name = ?')
@@ -87,14 +196,162 @@ export function findOrCreateArtist(rawName: string): number {
 
   const res = db
     .prepare('INSERT INTO artists (name, normalized_name) VALUES (?, ?)')
-    .run(primary, norm);
+    .run(cleaned, norm);
   const newArtistId = Number(res.lastInsertRowid);
 
   const settings = loadSettings();
   if (settings.enableOnlineEnrichment && norm !== 'unknown artist') {
-    void fetchArtistCoverOnline(newArtistId, primary).catch(() => {});
+    void fetchArtistCoverOnline(newArtistId, cleaned).catch(() => {});
   }
   return newArtistId;
+}
+
+export function resolveArtistIds(rawInput: string | string[], split = true): number[] {
+  const names = split
+    ? splitArtistNames(rawInput)
+    : (Array.isArray(rawInput) ? rawInput : [rawInput])
+        .map((n) => cleanText(n) || n.trim())
+        .filter(Boolean);
+
+  const finalNames = names.length ? names : ['Unknown Artist'];
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  for (const name of finalNames) {
+    const id = findOrCreateArtist(name);
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+export function setTrackArtists(trackId: number, artistIds: number[]): void {
+  const uniqueIds = Array.from(new Set(artistIds.filter((id) => Number.isInteger(id) && id > 0)));
+  if (!uniqueIds.length) {
+    uniqueIds.push(findOrCreateArtist('Unknown Artist'));
+  }
+  db.prepare('UPDATE tracks SET artist_id = ? WHERE id = ?').run(uniqueIds[0], trackId);
+  db.prepare('DELETE FROM track_artists WHERE track_id = ?').run(trackId);
+  const ins = db.prepare(
+    'INSERT OR IGNORE INTO track_artists (track_id, artist_id, position) VALUES (?, ?, ?)'
+  );
+  uniqueIds.forEach((artistId, idx) => ins.run(trackId, artistId, idx));
+}
+
+export function setTrackAlbumArtists(trackId: number, albumArtistIds: number[]): void {
+  const uniqueIds = Array.from(new Set(albumArtistIds.filter((id) => Number.isInteger(id) && id > 0)));
+  db.prepare('DELETE FROM track_album_artists WHERE track_id = ?').run(trackId);
+  if (!uniqueIds.length) {
+    db.prepare('UPDATE tracks SET album_artist = NULL WHERE id = ?').run(trackId);
+    return;
+  }
+  const ins = db.prepare(
+    'INSERT OR IGNORE INTO track_album_artists (track_id, artist_id, position) VALUES (?, ?, ?)'
+  );
+  uniqueIds.forEach((artistId, idx) => ins.run(trackId, artistId, idx));
+  const nameById = new Map<number, string>();
+  const rows = db
+    .prepare(
+      `SELECT id, name FROM artists WHERE id IN (SELECT value FROM json_each(?))`
+    )
+    .all(JSON.stringify(uniqueIds)) as Array<{ id: number; name: string }>;
+  for (const r of rows) nameById.set(r.id, r.name);
+  const display = uniqueIds
+    .map((id) => nameById.get(id))
+    .filter((n): n is string => Boolean(n))
+    .join(', ');
+  db.prepare('UPDATE tracks SET album_artist = ? WHERE id = ?').run(display || null, trackId);
+}
+
+export function refreshTrackAlbumArtistCache(trackIds?: number[]): void {
+  const map = getTrackAlbumArtistMap(trackIds);
+  const upd = db.prepare('UPDATE tracks SET album_artist = ? WHERE id = ?');
+  if (trackIds && trackIds.length) {
+    for (const tid of trackIds) {
+      const list = map.get(tid) || [];
+      upd.run(list.length ? list.map((a) => a.name).join(', ') : null, tid);
+    }
+    return;
+  }
+  const allTracks = db
+    .prepare('SELECT id, album_artist FROM tracks')
+    .all() as Array<{ id: number; album_artist: string | null }>;
+  for (const t of allTracks) {
+    const list = map.get(t.id) || [];
+    const next = list.length ? list.map((a) => a.name).join(', ') : null;
+    if (next !== t.album_artist) {
+      upd.run(next, t.id);
+    }
+  }
+}
+
+export function cleanupOrphanArtists(): number {
+  const res = db.prepare(`
+    DELETE FROM artists
+    WHERE id NOT IN (SELECT DISTINCT artist_id FROM tracks)
+      AND id NOT IN (SELECT DISTINCT artist_id FROM track_artists)
+      AND id NOT IN (SELECT DISTINCT artist_id FROM track_album_artists)
+  `).run();
+  return Number(res.changes || 0);
+}
+
+export function getTrackArtistMap(trackIds?: number[]): Map<number, ArtistRef[]> {
+  const map = new Map<number, ArtistRef[]>();
+  const rows = trackIds && trackIds.length
+    ? (db
+        .prepare(`
+          SELECT ta.track_id, a.id, a.name
+          FROM track_artists ta
+          JOIN artists a ON a.id = ta.artist_id
+          WHERE ta.track_id IN (SELECT value FROM json_each(?))
+          ORDER BY ta.track_id ASC, ta.position ASC
+        `)
+        .all(JSON.stringify(trackIds)) as Array<{ track_id: number; id: number; name: string }>)
+    : (db
+        .prepare(`
+          SELECT ta.track_id, a.id, a.name
+          FROM track_artists ta
+          JOIN artists a ON a.id = ta.artist_id
+          ORDER BY ta.track_id ASC, ta.position ASC
+        `)
+        .all() as Array<{ track_id: number; id: number; name: string }>);
+
+  for (const r of rows) {
+    const list = map.get(r.track_id) || [];
+    list.push({ id: r.id, name: r.name });
+    map.set(r.track_id, list);
+  }
+  return map;
+}
+
+export function getTrackAlbumArtistMap(trackIds?: number[]): Map<number, ArtistRef[]> {
+  const map = new Map<number, ArtistRef[]>();
+  const rows = trackIds && trackIds.length
+    ? (db
+        .prepare(`
+          SELECT taa.track_id, a.id, a.name
+          FROM track_album_artists taa
+          JOIN artists a ON a.id = taa.artist_id
+          WHERE taa.track_id IN (SELECT value FROM json_each(?))
+          ORDER BY taa.track_id ASC, taa.position ASC
+        `)
+        .all(JSON.stringify(trackIds)) as Array<{ track_id: number; id: number; name: string }>)
+    : (db
+        .prepare(`
+          SELECT taa.track_id, a.id, a.name
+          FROM track_album_artists taa
+          JOIN artists a ON a.id = taa.artist_id
+          ORDER BY taa.track_id ASC, taa.position ASC
+        `)
+        .all() as Array<{ track_id: number; id: number; name: string }>);
+
+  for (const r of rows) {
+    const list = map.get(r.track_id) || [];
+    list.push({ id: r.id, name: r.name });
+    map.set(r.track_id, list);
+  }
+  return map;
 }
 
 export async function fetchArtistCoverOnline(
@@ -107,15 +364,14 @@ export async function fetchArtistCoverOnline(
 
   // 1. Try Deezer public artist search (real high-res artist portraits, zero API key)
   try {
-    const res = await fetch(
-      `https://api.deezer.com/search/artist?q=${encodeURIComponent(artistName)}&limit=1`,
-      { signal: AbortSignal.timeout(4000), headers: { 'User-Agent': 'PulseWrap/1.1' } }
-    );
-    if (res.ok) {
-      const json = (await res.json()) as {
-        data?: Array<{ picture_xl?: string; picture_big?: string; picture_medium?: string }>;
-      };
-      const hit = json.data?.[0];
+    const res = await proxyFetchJson<{
+      data?: Array<{ picture_xl?: string; picture_big?: string; picture_medium?: string }>;
+    }>(`https://api.deezer.com/search/artist?q=${encodeURIComponent(artistName)}&limit=1`, {
+      timeoutMs: 4000,
+      headers: { 'User-Agent': 'PulseWrap/1.1' }
+    });
+    if (res.ok && res.data) {
+      const hit = res.data.data?.[0];
       imageUrl = hit?.picture_xl || hit?.picture_big || hit?.picture_medium || null;
     }
   } catch {
@@ -125,13 +381,12 @@ export async function fetchArtistCoverOnline(
   // 2. Fallback to iTunes Search artwork
   if (!imageUrl) {
     try {
-      const res = await fetch(
+      const res = await proxyFetchJson<{ results?: Array<{ artworkUrl100?: string }> }>(
         `https://itunes.apple.com/search?term=${encodeURIComponent(artistName)}&entity=song&limit=1`,
-        { signal: AbortSignal.timeout(3500), headers: { 'User-Agent': 'PulseWrap/1.1' } }
+        { timeoutMs: 3500, headers: { 'User-Agent': 'PulseWrap/1.1' } }
       );
-      if (res.ok) {
-        const json = (await res.json()) as { results?: Array<{ artworkUrl100?: string }> };
-        const art = json.results?.[0]?.artworkUrl100;
+      if (res.ok && res.data) {
+        const art = res.data.results?.[0]?.artworkUrl100;
         if (art) imageUrl = art.replace('100x100bb', '600x600bb');
       }
     } catch {
@@ -142,10 +397,11 @@ export async function fetchArtistCoverOnline(
   if (!imageUrl) return null;
 
   try {
-    const imgRes = await fetch(imageUrl, { signal: AbortSignal.timeout(4500) });
+    const imgRes = await proxyFetchBuffer(imageUrl, { timeoutMs: 4500 });
     if (!imgRes.ok) return null;
-    const buf = Buffer.from(await imgRes.arrayBuffer());
-    const contentType = imgRes.headers.get('content-type') || '';
+    const buf = imgRes.buffer;
+    const rawCt = imgRes.headers['content-type'];
+    const contentType = Array.isArray(rawCt) ? rawCt[0] || '' : rawCt || '';
     const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
     const picHash = crypto.createHash('md5').update(buf).digest('hex');
     const filename = `artist-${picHash}.${ext}`;
@@ -213,6 +469,28 @@ export async function computeFileQuality(filePath: string): Promise<string | nul
   }
 }
 
+export function computeBufferHash(buf: Buffer): { hash: string; size: number } {
+  const hash = crypto.createHash('sha256');
+  const chunkSize = Math.min(buf.length, 2 * 1024 * 1024);
+  hash.update(buf.subarray(0, chunkSize));
+  hash.update(String(buf.length));
+  return { hash: hash.digest('hex'), size: buf.length };
+}
+
+export function resolveUniqueFilePath(dir: string, filename: string): string {
+  const candidate = path.join(dir, filename);
+  if (!fs.existsSync(candidate)) return candidate;
+  const ext = path.extname(filename);
+  const stem = filename.slice(0, filename.length - ext.length);
+  let counter = 2;
+  while (counter < 10000) {
+    const next = path.join(dir, `${stem} (${counter})${ext}`);
+    if (!fs.existsSync(next)) return next;
+    counter++;
+  }
+  return path.join(dir, `${stem} (${Date.now()})${ext}`);
+}
+
 export function computeFileHash(filePath: string): { hash: string; size: number } {
   const stat = fs.statSync(filePath);
   const hash = crypto.createHash('sha256');
@@ -230,31 +508,77 @@ export function computeFileHash(filePath: string): { hash: string; size: number 
   return { hash: hash.digest('hex'), size: stat.size };
 }
 
-export async function indexAudioFile(
+export interface IndexAudioOptions {
+  allowS3Offload?: boolean;
+}
+
+const indexingByPath = new Map<string, Promise<number | null>>();
+
+export function indexAudioFile(
   filePath: string,
-  origin: 'local' | 'telegram' | 'upload' = 'local'
+  origin: 'local' | 'telegram' | 'upload' = 'local',
+  options?: IndexAudioOptions
+): Promise<number | null> {
+  const key = path.resolve(filePath);
+  const existing = indexingByPath.get(key);
+  if (existing) return existing;
+
+  const task = indexAudioFileInternal(filePath, origin, options).finally(() => {
+    indexingByPath.delete(key);
+  });
+  indexingByPath.set(key, task);
+  return task;
+}
+
+async function indexAudioFileInternal(
+  filePath: string,
+  origin: 'local' | 'telegram' | 'upload' = 'local',
+  options?: IndexAudioOptions
 ): Promise<number | null> {
   if (!fs.existsSync(filePath)) return null;
 
   const byPath = db
-    .prepare('SELECT id, source_origin FROM tracks WHERE file_path = ?')
-    .get(filePath) as { id: number; source_origin: string } | undefined;
+    .prepare('SELECT id, source_origin, file_hash, file_size FROM tracks WHERE file_path = ?')
+    .get(filePath) as
+    | { id: number; source_origin: string; file_hash: string | null; file_size: number }
+    | undefined;
+
+  let reindexExistingId: number | null = null;
+  let precomputed: { hash: string; size: number } | null = null;
+
   if (byPath) {
-    if (byPath.source_origin !== origin) {
-      db.prepare('UPDATE tracks SET source_origin = ? WHERE id = ?').run(origin, byPath.id);
+    const currentSize = fs.statSync(filePath).size;
+    if (currentSize === byPath.file_size && byPath.file_hash) {
+      if (byPath.source_origin !== origin) {
+        db.prepare('UPDATE tracks SET source_origin = ? WHERE id = ?').run(origin, byPath.id);
+      }
+      return byPath.id;
     }
-    return byPath.id;
+    precomputed = computeFileHash(filePath);
+    if (byPath.file_hash && precomputed.hash === byPath.file_hash) {
+      if (byPath.source_origin !== origin || byPath.file_size !== precomputed.size) {
+        db.prepare('UPDATE tracks SET source_origin = ?, file_size = ? WHERE id = ?').run(
+          origin,
+          precomputed.size,
+          byPath.id
+        );
+      }
+      return byPath.id;
+    }
+    reindexExistingId = byPath.id;
   }
 
-  const { hash, size } = computeFileHash(filePath);
+  const { hash, size } = precomputed ?? computeFileHash(filePath);
 
   // Deduplicate exact identical binary files (e.g. "Song (2).mp3")
-  const byHash = db
-    .prepare('SELECT id, file_path, source_origin FROM tracks WHERE file_hash = ?')
-    .get(hash) as { id: number; file_path: string | null; source_origin: string } | undefined;
-  if (byHash && byHash.file_path && fs.existsSync(byHash.file_path)) {
+  const byHash = reindexExistingId
+    ? undefined
+    : (db
+        .prepare('SELECT id, file_path, storage_key, source_origin FROM tracks WHERE file_hash = ?')
+        .get(hash) as { id: number; file_path: string | null; storage_key: string | null; source_origin: string } | undefined);
+  if (byHash && (byHash.storage_key || (byHash.file_path && fs.existsSync(byHash.file_path)))) {
     // If duplicate exists in Telegram Desktop and a copy is now in ~/Music, prefer ~/Music
-    if (byHash.source_origin === 'telegram' && origin !== 'telegram') {
+    if (!byHash.storage_key && byHash.source_origin === 'telegram' && origin !== 'telegram') {
       db.prepare('UPDATE tracks SET file_path = ?, file_size = ?, source_origin = ? WHERE id = ?').run(
         filePath,
         size,
@@ -262,11 +586,19 @@ export async function indexAudioFile(
         byHash.id
       );
     }
+    if (options?.allowS3Offload && byHash.storage_key && loadSettings().s3DeleteLocalAfterUpload) {
+      try {
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } catch {
+        // ignore
+      }
+    }
     return byHash.id;
   }
 
   let title = '';
-  let artistName = '';
+  let rawTrackArtists: string[] = [];
+  let rawAlbumArtist = '';
   let album: string | null = null;
   let genre: string | null = null;
   let releaseYear: number | null = null;
@@ -279,7 +611,15 @@ export async function indexAudioFile(
   try {
     const meta = await parseFile(filePath, { duration: true });
     title = cleanText(meta.common.title);
-    artistName = cleanText(meta.common.artist || meta.common.albumartist);
+    if (meta.common.artists?.length) {
+      rawTrackArtists = meta.common.artists.map((a) => cleanText(a)).filter(Boolean);
+    } else if (meta.common.artist) {
+      rawTrackArtists = [cleanText(meta.common.artist)].filter(Boolean);
+    }
+    rawAlbumArtist = cleanText(meta.common.albumartist || '');
+    if (!rawTrackArtists.length && rawAlbumArtist) {
+      rawTrackArtists = [rawAlbumArtist];
+    }
     album = cleanText(meta.common.album) || null;
     genre = meta.common.genre?.[0] ? cleanText(meta.common.genre[0]) : null;
     releaseYear = meta.common.year || null;
@@ -305,20 +645,50 @@ export async function indexAudioFile(
 
   const fallback = parseFilenameFallback(filePath);
   if (!title) title = fallback.title;
-  if (!artistName) artistName = fallback.artist;
+  if (!rawTrackArtists.length) rawTrackArtists = [fallback.artist];
 
-  const artistId = findOrCreateArtist(artistName);
+  const artistIds = resolveArtistIds(rawTrackArtists, true);
+  const albumArtistIds = rawAlbumArtist
+    ? resolveArtistIds(rawAlbumArtist, true)
+    : album
+      ? artistIds
+      : [];
+  const primaryArtistId = artistIds[0];
+  const primaryArtistName = splitArtistNames(rawTrackArtists)[0] || 'Unknown Artist';
   const normTitle = normalizeKey(title) || normalizeKey(path.basename(filePath));
 
   // If an MPRIS-only placeholder track existed for this song, upgrade it with the real file!
-  const placeholder = db
-    .prepare(
-      "SELECT id FROM tracks WHERE artist_id = ? AND normalized_title = ? AND file_path IS NULL LIMIT 1"
-    )
-    .get(artistId, normTitle) as { id: number } | undefined;
+  const placeholder = reindexExistingId
+    ? undefined
+    : (db
+        .prepare(`
+          SELECT t.id FROM tracks t
+          WHERE t.normalized_title = ? AND t.file_path IS NULL AND t.storage_key IS NULL
+            AND (t.artist_id = ? OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ?))
+          LIMIT 1
+        `)
+        .get(normTitle, primaryArtistId, primaryArtistId) as { id: number } | undefined);
 
   let trackId: number;
-  if (placeholder) {
+  if (reindexExistingId !== null) {
+    db.prepare(`
+      UPDATE tracks SET
+        title = ?, normalized_title = ?, artist_id = ?,
+        album = ?, genre = ?, release_year = ?, track_number = ?, disc_number = ?,
+        duration_sec = ?, file_size = ?, file_hash = ?,
+        cover_path = ?, audio_quality = ?, source_origin = ?
+      WHERE id = ?
+    `).run(
+      title, normTitle, primaryArtistId,
+      album, genre, releaseYear, trackNumber, discNumber,
+      durationSec, size, hash,
+      coverFilename, audioQuality, origin,
+      reindexExistingId
+    );
+    trackId = reindexExistingId;
+    setTrackArtists(trackId, artistIds);
+    setTrackAlbumArtists(trackId, albumArtistIds);
+  } else if (placeholder) {
     db.prepare(`
       UPDATE tracks SET
         file_path = ?, file_size = ?, file_hash = ?,
@@ -339,6 +709,8 @@ export async function indexAudioFile(
       placeholder.id
     );
     trackId = placeholder.id;
+    setTrackArtists(trackId, artistIds);
+    setTrackAlbumArtists(trackId, albumArtistIds);
   } else if (byHash) {
     // Re-point missing file path to new location & origin
     db.prepare('UPDATE tracks SET file_path = ?, file_size = ?, audio_quality = COALESCE(?, audio_quality), source_origin = ? WHERE id = ?').run(
@@ -358,25 +730,43 @@ export async function indexAudioFile(
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
-        title, normTitle, artistId, album, genre, releaseYear, trackNumber, discNumber,
+        title, normTitle, primaryArtistId, album, genre, releaseYear, trackNumber, discNumber,
         durationSec, filePath, size, hash, coverFilename, audioQuality, origin
       );
     trackId = Number(res.lastInsertRowid);
+    setTrackArtists(trackId, artistIds);
+    setTrackAlbumArtists(trackId, albumArtistIds);
   }
 
   if (coverFilename) {
-    db.prepare('UPDATE artists SET image_path = COALESCE(image_path, ?) WHERE id = ?').run(
-      coverFilename,
-      artistId
-    );
+    const artistRow = db
+      .prepare('SELECT image_path FROM artists WHERE id = ?')
+      .get(primaryArtistId) as { image_path: string | null } | undefined;
+    if (artistIds.length === 1 || !artistRow?.image_path) {
+      db.prepare('UPDATE artists SET image_path = COALESCE(image_path, ?) WHERE id = ?').run(
+        coverFilename,
+        primaryArtistId
+      );
+    }
   }
 
   // Opportunistic non-blocking online cover art & genre enrichment
   const settings = loadSettings();
-  if (settings.enableOnlineEnrichment && (!coverFilename || !genre) && artistName !== 'Unknown Artist') {
-    void enrichTrackOnline(trackId, artistName, title).catch(() => {
+  if (settings.enableOnlineEnrichment && (!coverFilename || !genre) && primaryArtistName !== 'Unknown Artist') {
+    void enrichTrackOnline(trackId, primaryArtistName, title).catch(() => {
       // Offline or filtered — fail silently
     });
+  }
+
+  // Optional S3 offload-and-delete on explicit ingest (uploads, Telegram, downloader)
+  if (options?.allowS3Offload && isS3Configured(settings) && fs.existsSync(filePath)) {
+    const ext = path.extname(filePath).toLowerCase() || '.mp3';
+    const mime = AUDIO_MIME_BY_EXT[ext] || 'audio/mpeg';
+    try {
+      await offloadTrackToS3(trackId, filePath, hash, ext, mime, settings.s3DeleteLocalAfterUpload);
+    } catch (err) {
+      console.warn(`[s3] Offload failed for track #${trackId}, keeping local copy:`, (err as Error).message);
+    }
   }
 
   return trackId;
@@ -390,20 +780,20 @@ export async function enrichTrackOnline(
   const query = encodeURIComponent(`${artistName} ${title}`);
   const url = `https://itunes.apple.com/search?term=${query}&entity=song&limit=1`;
 
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(3500),
-    headers: { 'User-Agent': 'PulseWrap/1.0' }
-  });
-  if (!res.ok) return false;
-
-  const data = (await res.json()) as {
+  const res = await proxyFetchJson<{
     results?: Array<{
       primaryGenreName?: string;
       releaseDate?: string;
       collectionName?: string;
       artworkUrl100?: string;
     }>;
-  };
+  }>(url, {
+    timeoutMs: 3500,
+    headers: { 'User-Agent': 'PulseWrap/1.0' }
+  });
+  if (!res.ok || !res.data) return false;
+
+  const data = res.data;
   const hit = data.results?.[0];
   if (!hit) {
     db.prepare('UPDATE tracks SET enriched = 1 WHERE id = ?').run(trackId);
@@ -422,9 +812,9 @@ export async function enrichTrackOnline(
   if (current && !current.cover_path && hit.artworkUrl100) {
     const hiResUrl = hit.artworkUrl100.replace('100x100bb', '600x600bb');
     try {
-      const imgRes = await fetch(hiResUrl, { signal: AbortSignal.timeout(4000) });
+      const imgRes = await proxyFetchBuffer(hiResUrl, { timeoutMs: 4000 });
       if (imgRes.ok) {
-        const buf = Buffer.from(await imgRes.arrayBuffer());
+        const buf = imgRes.buffer;
         const picHash = crypto.createHash('md5').update(buf).digest('hex');
         savedCover = `${picHash}.jpg`;
         const dest = path.join(COVERS_DIR, savedCover);
@@ -477,13 +867,7 @@ export async function lookupTrackMetadataOnline(
   if (!term) return null;
 
   const url = `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=1`;
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(5000),
-    headers: { 'User-Agent': 'PulseWrap/1.2' }
-  });
-  if (!res.ok) return null;
-
-  const data = (await res.json()) as {
+  const res = await proxyFetchJson<{
     results?: Array<{
       trackName?: string;
       artistName?: string;
@@ -492,7 +876,13 @@ export async function lookupTrackMetadataOnline(
       collectionName?: string;
       artworkUrl100?: string;
     }>;
-  };
+  }>(url, {
+    timeoutMs: 5000,
+    headers: { 'User-Agent': 'PulseWrap/1.2' }
+  });
+  if (!res.ok || !res.data) return null;
+
+  const data = res.data;
   const hit = data.results?.[0];
   if (!hit) return null;
 
@@ -500,9 +890,9 @@ export async function lookupTrackMetadataOnline(
   if (hit.artworkUrl100) {
     const hiResUrl = hit.artworkUrl100.replace('100x100bb', '600x600bb');
     try {
-      const imgRes = await fetch(hiResUrl, { signal: AbortSignal.timeout(5000) });
+      const imgRes = await proxyFetchBuffer(hiResUrl, { timeoutMs: 5000 });
       if (imgRes.ok) {
-        const buf = Buffer.from(await imgRes.arrayBuffer());
+        const buf = imgRes.buffer;
         const picHash = crypto.createHash('md5').update(buf).digest('hex');
         savedCover = `${picHash}.jpg`;
         const dest = path.join(COVERS_DIR, savedCover);
@@ -560,12 +950,18 @@ export function matchOrCreateMprisTrack(
   }
 
   const normTitle = normalizeKey(finalTitle) || 'unknown track';
-  const artistId = findOrCreateArtist(cleanedArtist);
+  const artistIds = resolveArtistIds(cleanedArtist, true);
+  const primaryArtistId = artistIds[0];
 
-  // 2. Exact normalized artist + title match
+  // 2. Exact normalized artist (primary or co-artist) + title match
   const exact = db
-    .prepare('SELECT id FROM tracks WHERE artist_id = ? AND normalized_title = ? LIMIT 1')
-    .get(artistId, normTitle) as { id: number } | undefined;
+    .prepare(`
+      SELECT t.id FROM tracks t
+      WHERE t.normalized_title = ?
+        AND (t.artist_id = ? OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ?))
+      LIMIT 1
+    `)
+    .get(normTitle, primaryArtistId, primaryArtistId) as { id: number } | undefined;
   if (exact) return exact.id;
 
   // 3. Title match when artist was unknown
@@ -582,13 +978,142 @@ export function matchOrCreateMprisTrack(
       INSERT INTO tracks (title, normalized_title, artist_id, duration_sec, source_origin)
       VALUES (?, ?, ?, ?, 'mpris')
     `)
-    .run(finalTitle, normTitle, artistId, durationSec);
+    .run(finalTitle, normTitle, primaryArtistId, durationSec);
   const trackId = Number(res.lastInsertRowid);
+  setTrackArtists(trackId, artistIds);
 
   const settings = loadSettings();
   if (settings.enableOnlineEnrichment && cleanedArtist !== 'Unknown Artist') {
-    void enrichTrackOnline(trackId, cleanedArtist, finalTitle).catch(() => {});
+    void enrichTrackOnline(trackId, splitArtistNames(cleanedArtist)[0] || cleanedArtist, finalTitle).catch(() => {});
   }
 
   return trackId;
+}
+
+export async function migrateExistingMultiArtistTracks(): Promise<{
+  migratedTracks: number;
+  cleanedArtists: number;
+}> {
+  const allArtists = db
+    .prepare('SELECT id, name FROM artists ORDER BY id ASC')
+    .all() as Array<{ id: number; name: string }>;
+
+  const multiArtists = allArtists.filter((a) => {
+    const parts = splitArtistNames(a.name);
+    if (parts.length > 1) return true;
+    return parts.length === 1 && normalizeKey(parts[0]) !== normalizeKey(a.name);
+  });
+  const explicitAlbumArtistByAlbum = new Map<string, number[]>();
+  const migratedTrackIds = new Set<number>();
+
+  // Pre-scan explicit embedded albumartist tags for albums touched by multi-artist rows
+  if (multiArtists.length > 0) {
+    const affectedAlbums = new Set<string>();
+    const getTracksForArtist = db.prepare(`
+      SELECT DISTINCT t.id, t.album, t.file_path
+      FROM tracks t
+      LEFT JOIN track_artists ta ON ta.track_id = t.id
+      WHERE t.artist_id = ? OR ta.artist_id = ?
+    `);
+    for (const ma of multiArtists) {
+      const tracks = getTracksForArtist.all(ma.id, ma.id) as Array<{
+        id: number;
+        album: string | null;
+        file_path: string | null;
+      }>;
+      for (const tr of tracks) {
+        if (tr.album?.trim()) affectedAlbums.add(tr.album.trim().toLowerCase());
+      }
+    }
+
+    if (affectedAlbums.size > 0) {
+      const candidateTracks = db
+        .prepare("SELECT id, album, file_path FROM tracks WHERE file_path IS NOT NULL AND album IS NOT NULL AND TRIM(album) != ''")
+        .all() as Array<{ id: number; album: string; file_path: string }>;
+      for (const ct of candidateTracks) {
+        const key = ct.album.trim().toLowerCase();
+        if (!affectedAlbums.has(key) || explicitAlbumArtistByAlbum.has(key)) continue;
+        if (!fs.existsSync(ct.file_path)) continue;
+        try {
+          const meta = await parseFile(ct.file_path, { skipCovers: true, duration: false });
+          const aa = cleanText(meta.common.albumartist || '');
+          if (aa) {
+            explicitAlbumArtistByAlbum.set(key, resolveArtistIds(aa, true));
+          }
+        } catch {
+          // ignore unreadable metadata
+        }
+      }
+    }
+
+    for (const ma of multiArtists) {
+      const tracks = getTracksForArtist.all(ma.id, ma.id) as Array<{
+        id: number;
+        album: string | null;
+        file_path: string | null;
+      }>;
+      const splitNames = splitArtistNames(ma.name);
+      const individualIds = resolveArtistIds(splitNames, false);
+
+      for (const tr of tracks) {
+        setTrackArtists(tr.id, individualIds);
+        let albumArtistIds: number[] = [];
+        if (tr.file_path && fs.existsSync(tr.file_path)) {
+          try {
+            const meta = await parseFile(tr.file_path, { skipCovers: true, duration: false });
+            const aa = cleanText(meta.common.albumartist || '');
+            if (aa) {
+              albumArtistIds = resolveArtistIds(aa, true);
+              if (tr.album?.trim()) {
+                explicitAlbumArtistByAlbum.set(tr.album.trim().toLowerCase(), albumArtistIds);
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+        if (!albumArtistIds.length && tr.album?.trim()) {
+          albumArtistIds = explicitAlbumArtistByAlbum.get(tr.album.trim().toLowerCase()) || individualIds;
+        }
+        setTrackAlbumArtists(tr.id, albumArtistIds);
+        migratedTrackIds.add(tr.id);
+      }
+    }
+  }
+
+  // Ensure any remaining active album tracks missing track_album_artists get populated cleanly
+  const unpopulatedAlbumTracks = db
+    .prepare(`
+      SELECT t.id, t.album, t.file_path
+      FROM tracks t
+      WHERE t.file_path IS NOT NULL
+        AND t.album IS NOT NULL AND TRIM(t.album) != ''
+        AND t.id NOT IN (SELECT DISTINCT track_id FROM track_album_artists)
+    `)
+    .all() as Array<{ id: number; album: string; file_path: string }>;
+
+  for (const tr of unpopulatedAlbumTracks) {
+    let albumArtistIds: number[] = [];
+    if (fs.existsSync(tr.file_path)) {
+      try {
+        const meta = await parseFile(tr.file_path, { skipCovers: true, duration: false });
+        const aa = cleanText(meta.common.albumartist || '');
+        if (aa) albumArtistIds = resolveArtistIds(aa, true);
+      } catch {
+        // ignore
+      }
+    }
+    if (!albumArtistIds.length) {
+      const existingRows = db
+        .prepare('SELECT artist_id FROM track_artists WHERE track_id = ? ORDER BY position ASC')
+        .all(tr.id) as Array<{ artist_id: number }>;
+      albumArtistIds = existingRows.map((r) => r.artist_id);
+    }
+    setTrackAlbumArtists(tr.id, albumArtistIds);
+    migratedTrackIds.add(tr.id);
+  }
+
+  refreshTrackAlbumArtistCache();
+  const cleanedArtists = cleanupOrphanArtists();
+  return { migratedTracks: migratedTrackIds.size, cleanedArtists };
 }

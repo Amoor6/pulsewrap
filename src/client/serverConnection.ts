@@ -127,8 +127,32 @@ export function apiUrl(path: string): string {
   return activeOrigin ? `${activeOrigin}${normalizedPath}` : normalizedPath;
 }
 
+const authRequiredListeners = new Set<() => void>();
+
+export function onAuthRequired(cb: () => void): () => void {
+  authRequiredListeners.add(cb);
+  return () => {
+    authRequiredListeners.delete(cb);
+  };
+}
+
+export function notifyAuthRequired(): void {
+  for (const cb of authRequiredListeners) cb();
+}
+
 export function apiFetch(path: string, init?: RequestInit): Promise<Response> {
-  return fetch(apiUrl(path), init);
+  return fetch(apiUrl(path), { credentials: 'include', ...init }).then((res) => {
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      void res
+        .clone()
+        .json()
+        .then((j) => {
+          if (j && j.authRequired) notifyAuthRequired();
+        })
+        .catch(() => {});
+    }
+    return res;
+  });
 }
 
 export function getLearnedEndpoints(): string[] {
@@ -210,6 +234,7 @@ function setActiveEndpoint(originUrl: string): void {
 async function probeOrigin(originUrl: string, timeoutMs: number): Promise<{ origin: string; health: HealthProbePayload }> {
   const res = await fetch(`${originUrl}/api/health?t=${Date.now()}`, {
     cache: 'no-store',
+    credentials: 'include',
     signal: AbortSignal.timeout(timeoutMs)
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -244,6 +269,82 @@ function buildCandidateOrigins(): string[] {
   const port = window.location.port || (proto === 'https:' ? '4583' : '4580');
   push(`${proto}//10.42.0.1:${port}`);
   return list;
+}
+
+let lastSubnetScanMs = 0;
+
+function extractLanPrefixes(): string[] {
+  const prefixes = new Set<string>();
+  const sources = [
+    window.location.hostname,
+    ...getCustomEndpoints().map((u) => {
+      try {
+        return new URL(u).hostname;
+      } catch {
+        return '';
+      }
+    }),
+    ...getLearnedEndpoints().map((u) => {
+      try {
+        return new URL(u).hostname;
+      } catch {
+        return '';
+      }
+    })
+  ];
+
+  for (const host of sources) {
+    const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.\d{1,3}$/);
+    if (!m) continue;
+    const prefix = `${m[1]}.${m[2]}.${m[3]}.`;
+    // Skip loopback and hotspot gateway (already probed directly)
+    if (prefix.startsWith('127.') || prefix === '10.42.0.') continue;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    const isPrivate =
+      a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+    if (isPrivate) {
+      prefixes.add(prefix);
+      if (prefixes.size >= 2) break;
+    }
+  }
+  return Array.from(prefixes);
+}
+
+async function discoverOnKnownSubnets(
+  alreadyTried: Set<string>
+): Promise<{ origin: string; health: HealthProbePayload } | null> {
+  const now = Date.now();
+  if (now - lastSubnetScanMs < 30_000) return null;
+  lastSubnetScanMs = now;
+
+  const prefixes = extractLanPrefixes();
+  if (!prefixes.length) return null;
+
+  const proto = window.location.protocol;
+  const port = window.location.port || (proto === 'https:' ? '4583' : '4580');
+
+  const targets: string[] = [];
+  for (const prefix of prefixes) {
+    for (let last = 2; last <= 254; last++) {
+      const origin = normalizeOrigin(`${proto}//${prefix}${last}:${port}`);
+      if (origin && !alreadyTried.has(origin)) {
+        targets.push(origin);
+      }
+    }
+  }
+
+  let found: { origin: string; health: HealthProbePayload } | null = null;
+  const batchSize = 24;
+  for (let i = 0; i < targets.length && !found && navigator.onLine; i += batchSize) {
+    const batch = targets.slice(i, i + batchSize);
+    try {
+      found = await Promise.any(batch.map((originUrl) => probeOrigin(originUrl, 850)));
+    } catch {
+      // continue to next batch
+    }
+  }
+  return found;
 }
 
 export async function discoverServerConnection(): Promise<ServerConnectionInfo> {
@@ -294,6 +395,21 @@ export async function discoverServerConnection(): Promise<ServerConnectionInfo> 
       }
     } catch {
       // No known endpoint is currently reachable
+    }
+  }
+
+  // Last-resort /24 LAN subnet sweep to survive router DHCP IP changes
+  if (!isLocalhostPage() && navigator.onLine) {
+    const hit = await discoverOnKnownSubnets(new Set(candidates));
+    if (hit && navigator.onLine) {
+      setActiveEndpoint(hit.origin);
+      learnEndpointsFromHealth(hit.health);
+      return {
+        reachable: true,
+        activeOrigin,
+        activeUrl: hit.origin,
+        label: activeLabel
+      };
     }
   }
 

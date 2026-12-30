@@ -5,23 +5,51 @@ import {
   Disc3,
   HardDriveDownload,
   MoreHorizontal,
+  Pencil,
   Play,
   Search,
   Shuffle,
   X
 } from 'lucide-react';
-import type { Track } from '../types';
+import type { Artist, ArtistRef, Track } from '../types';
 import { CoverArt } from './CoverArt';
+import { EditAlbumModal } from './EditAlbumModal';
 import { SongRow } from './SongRow';
 
 interface AlbumSummary {
   key: string;
   name: string;
   artistName: string;
+  albumArtists: ArtistRef[];
   year: number | null;
   coverPath: string | null;
   tracks: Track[];
   totalDurationSec: number;
+}
+
+export function getAlbumGrouping(track: Track): {
+  key: string;
+  albumName: string;
+  albumArtists: ArtistRef[];
+  displayArtistName: string;
+} | null {
+  const alb = track.album?.trim();
+  if (!alb) return null;
+  const albumArtists: ArtistRef[] = track.album_artists?.length
+    ? track.album_artists
+    : track.artists?.length
+      ? track.artists
+      : [{ id: track.artist_id, name: track.artist_name }];
+  const sortedIds = albumArtists
+    .map((a) => a.id)
+    .sort((a, b) => a - b)
+    .join(',');
+  return {
+    key: `${alb.toLowerCase()}::${sortedIds}`,
+    albumName: alb,
+    albumArtists,
+    displayArtistName: albumArtists.map((a) => a.name).join(', ')
+  };
 }
 
 function formatTime(sec: number): string {
@@ -53,15 +81,20 @@ export function sortAlbumTracks(tracks: Track[]): Track[] {
 
 export function AlbumsView({
   tracks,
+  artists,
   currentTrackId,
   isPlaying,
   offlineIds,
   onPlayTrack,
   onOpenTrackMenu,
   onQueueTrack,
-  onDownloadAlbum
+  onDownloadAlbum,
+  onSelectArtist,
+  onLibraryChanged,
+  onNotify
 }: {
   tracks: Track[];
+  artists: Artist[];
   currentTrackId: number | null;
   isPlaying: boolean;
   offlineIds: Set<number>;
@@ -69,29 +102,33 @@ export function AlbumsView({
   onOpenTrackMenu: (track: Track, playlistOnly?: boolean) => void;
   onQueueTrack: (track: Track) => void;
   onDownloadAlbum: (tracks: Track[]) => void;
+  onSelectArtist?: (artistId: number) => void;
+  onLibraryChanged: () => void;
+  onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const [selectedAlbumKey, setSelectedAlbumKey] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [editingAlbum, setEditingAlbum] = useState(false);
 
   const albums = useMemo(() => {
-    const byKey = new Map<string, Track[]>();
+    const byKey = new Map<string, { meta: NonNullable<ReturnType<typeof getAlbumGrouping>>; list: Track[] }>();
     for (const t of tracks) {
-      const alb = t.album?.trim();
-      if (!alb) continue;
-      const key = `${alb.toLowerCase()}::${t.artist_name.toLowerCase()}`;
-      const list = byKey.get(key) || [];
-      list.push(t);
-      byKey.set(key, list);
+      const grp = getAlbumGrouping(t);
+      if (!grp) continue;
+      const entry = byKey.get(grp.key) || { meta: grp, list: [] };
+      entry.list.push(t);
+      byKey.set(grp.key, entry);
     }
 
     const result: AlbumSummary[] = [];
-    for (const [key, list] of byKey.entries()) {
+    for (const [key, { meta, list }] of byKey.entries()) {
       const sorted = sortAlbumTracks(list);
       const totalDurationSec = sorted.reduce((acc, t) => acc + (t.duration_sec || 0), 0);
       result.push({
         key,
-        name: sorted[0].album || 'Album',
-        artistName: sorted[0].artist_name,
+        name: sorted[0].album || meta.albumName,
+        artistName: meta.displayArtistName,
+        albumArtists: meta.albumArtists,
         year: sorted.find((t) => t.release_year)?.release_year ?? null,
         coverPath: sorted.find((t) => t.cover_path)?.cover_path ?? null,
         tracks: sorted,
@@ -133,28 +170,47 @@ export function AlbumsView({
           <ArrowLeft className="w-4 h-4" /> All Albums
         </button>
 
-        <div className="rounded-3xl bg-zinc-900/75 border border-zinc-800/90 p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center gap-4 min-w-0">
+        <div className="rounded-3xl bg-gradient-to-b from-zinc-900 via-zinc-900/90 to-zinc-950/95 border border-zinc-800/90 p-5 sm:p-7 flex flex-col sm:flex-row items-center sm:items-end gap-5 sm:gap-6 min-w-0">
           <CoverArt
             coverPath={selectedAlbum.coverPath}
             title={selectedAlbum.name}
-            className="w-28 h-28 sm:w-32 sm:h-32 rounded-2xl shadow-xl ring-1 ring-white/10"
+            className="w-44 h-44 sm:w-52 sm:h-52 rounded-3xl shadow-2xl ring-1 ring-white/15 mx-auto sm:mx-0 shrink-0"
           />
-          <div className="flex-1 min-w-0 space-y-2">
-            <div>
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
-                Album {selectedAlbum.year ? `• ${selectedAlbum.year}` : ''}
-              </div>
-              <h2 className="text-xl sm:text-2xl font-extrabold text-white truncate">
-                {selectedAlbum.name}
-              </h2>
-              <div className="text-sm text-zinc-400 truncate">
-                {selectedAlbum.artistName} • {selectedAlbum.tracks.length}{' '}
-                {selectedAlbum.tracks.length === 1 ? 'song' : 'songs'} •{' '}
-                {formatAlbumDuration(selectedAlbum.totalDurationSec)}
-              </div>
+          <div className="flex-1 min-w-0 text-center sm:text-left space-y-2.5 w-full">
+            <div className="text-[11px] font-semibold uppercase tracking-widest text-emerald-400">
+              Album {selectedAlbum.year ? `• ${selectedAlbum.year}` : ''}
+            </div>
+            <h2 className="text-2xl sm:text-3xl font-black text-white leading-tight break-words">
+              {selectedAlbum.name}
+            </h2>
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5">
+              {selectedAlbum.albumArtists.map((aa) =>
+                onSelectArtist ? (
+                  <button
+                    key={aa.id}
+                    type="button"
+                    onClick={() => onSelectArtist(aa.id)}
+                    className="inline-flex items-center px-2.5 py-1 rounded-full bg-zinc-950/80 border border-zinc-700/80 text-xs font-semibold text-zinc-200 hover:border-emerald-500/40 hover:text-emerald-200 transition cursor-pointer"
+                  >
+                    {aa.name}
+                  </button>
+                ) : (
+                  <span
+                    key={aa.id}
+                    className="inline-flex items-center px-2.5 py-1 rounded-full bg-zinc-950/80 border border-zinc-700/80 text-xs font-semibold text-zinc-200"
+                  >
+                    {aa.name}
+                  </span>
+                )
+              )}
+            </div>
+            <div className="text-xs text-zinc-400 tabular-nums">
+              {selectedAlbum.tracks.length}{' '}
+              {selectedAlbum.tracks.length === 1 ? 'song' : 'songs'} •{' '}
+              {formatAlbumDuration(selectedAlbum.totalDurationSec)}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 pt-1">
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-2 pt-1.5">
               <button
                 type="button"
                 onClick={() => ids.length && onPlayTrack(ids[0], ids)}
@@ -189,6 +245,13 @@ export function AlbumsView({
                 )}
                 <span>{undownloaded === 0 ? 'Saved Offline' : `Save Album (${undownloaded})`}</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setEditingAlbum(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-950 border border-zinc-700 text-zinc-200 text-xs font-semibold hover:text-white hover:bg-zinc-800 transition cursor-pointer"
+              >
+                <Pencil className="w-3.5 h-3.5 text-emerald-400" /> Edit Album
+              </button>
             </div>
           </div>
         </div>
@@ -198,6 +261,9 @@ export function AlbumsView({
             const active = currentTrackId === track.id;
             const cached = offlineIds.has(track.id);
             const displayNum = track.track_number ?? idx + 1;
+            const showTrackArtist =
+              track.artist_name.trim().toLowerCase() !==
+              selectedAlbum.artistName.trim().toLowerCase();
             return (
               <SongRow
                 key={track.id}
@@ -219,13 +285,19 @@ export function AlbumsView({
                     {track.title}
                   </div>
                   <div className="flex items-center gap-1.5 text-xs text-zinc-400 min-w-0">
+                    {showTrackArtist && (
+                      <span className="truncate text-zinc-300">{track.artist_name}</span>
+                    )}
                     {track.duration_sec > 0 && (
-                      <span className="tabular-nums">{formatTime(track.duration_sec)}</span>
+                      <span className="tabular-nums shrink-0">
+                        {showTrackArtist ? '• ' : ''}
+                        {formatTime(track.duration_sec)}
+                      </span>
                     )}
                     {track.play_count > 0 && (
-                      <span className="text-emerald-400/90 tabular-nums">• {track.play_count}x</span>
+                      <span className="text-emerald-400/90 tabular-nums shrink-0">• {track.play_count}x</span>
                     )}
-                    {cached && <span className="text-cyan-300">• Saved</span>}
+                    {cached && <span className="text-cyan-300 shrink-0">• Saved</span>}
                   </div>
                 </div>
                 <button
@@ -243,6 +315,21 @@ export function AlbumsView({
             );
           })}
         </div>
+
+        {editingAlbum && (
+          <EditAlbumModal
+            albumName={selectedAlbum.name}
+            albumArtists={selectedAlbum.albumArtists}
+            releaseYear={selectedAlbum.year}
+            trackIds={ids}
+            allArtists={artists}
+            onClose={() => setEditingAlbum(false)}
+            onSaved={(msg) => {
+              onNotify('success', msg);
+              onLibraryChanged();
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -277,7 +364,7 @@ export function AlbumsView({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3.5 min-w-0">
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-4 min-w-0">
           {filteredAlbums.map((alb) => {
             const allSaved = alb.tracks.every((t) => offlineIds.has(t.id));
             return (
@@ -285,26 +372,26 @@ export function AlbumsView({
                 key={alb.key}
                 type="button"
                 onClick={() => setSelectedAlbumKey(alb.key)}
-                className="group text-left rounded-2xl bg-zinc-900/60 border border-zinc-800/80 hover:border-zinc-700 p-2.5 space-y-2 transition active:scale-[0.98] cursor-pointer min-w-0"
+                className="group text-left rounded-3xl bg-zinc-900/70 border border-zinc-800/80 hover:border-zinc-600/80 hover:bg-zinc-900 p-3 space-y-2.5 transition active:scale-[0.98] cursor-pointer min-w-0 shadow-lg shadow-black/20"
               >
-                <div className="relative aspect-square w-full overflow-hidden rounded-xl">
+                <div className="relative aspect-square w-full overflow-hidden rounded-2xl ring-1 ring-white/5">
                   <CoverArt
                     coverPath={alb.coverPath}
                     title={alb.name}
-                    className="w-full h-full rounded-xl group-hover:scale-[1.03] transition-transform duration-300"
+                    className="w-full h-full rounded-2xl group-hover:scale-[1.03] transition-transform duration-300"
                   />
                   {allSaved && (
                     <span
-                      className="absolute top-2 right-2 p-1 rounded-full bg-zinc-950/80 text-emerald-400 backdrop-blur"
+                      className="absolute top-2.5 right-2.5 p-1 rounded-full bg-zinc-950/80 text-emerald-400 backdrop-blur"
                       title="Album saved offline"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
                     </span>
                   )}
                 </div>
-                <div className="min-w-0">
-                  <div className="text-sm font-bold text-white truncate">{alb.name}</div>
-                  <div className="text-xs text-zinc-400 truncate">{alb.artistName}</div>
+                <div className="min-w-0 px-0.5">
+                  <div className="text-sm sm:text-[15px] font-bold text-white truncate">{alb.name}</div>
+                  <div className="text-xs text-zinc-400 truncate mt-0.5">{alb.artistName}</div>
                   <div className="text-[11px] text-zinc-500 mt-0.5 tabular-nums">
                     {alb.tracks.length} {alb.tracks.length === 1 ? 'track' : 'tracks'}
                     {alb.year ? ` • ${alb.year}` : ''}

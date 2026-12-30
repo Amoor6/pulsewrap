@@ -18,6 +18,7 @@ export function TagEditorModal({
 }) {
   const [title, setTitle] = useState(track.title);
   const [artistName, setArtistName] = useState(track.artist_name);
+  const [albumArtist, setAlbumArtist] = useState(track.album_artist || '');
   const [album, setAlbum] = useState(track.album || '');
   const [genre, setGenre] = useState(track.genre || '');
   const [releaseYear, setReleaseYear] = useState(track.release_year ? String(track.release_year) : '');
@@ -154,6 +155,7 @@ export function TagEditorModal({
         body: JSON.stringify({
           title: title.trim(),
           artistName: artistName.trim(),
+          albumArtist: albumArtist.trim() || null,
           album: album.trim() || null,
           genre: genre.trim() || null,
           releaseYear: releaseYear.trim() ? Number(releaseYear.trim()) : null
@@ -268,13 +270,26 @@ export function TagEditorModal({
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-zinc-400 mb-1">Artist *</label>
+            <label className="block text-xs font-medium text-zinc-400 mb-1">Artist(s) *</label>
             <input
               value={artistName}
               onChange={(e) => {
                 setArtistName(e.target.value);
                 if (error) setError(null);
               }}
+              className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 focus:border-emerald-500 focus:outline-none text-[16px] sm:text-sm text-white transition"
+            />
+            <p className="text-[11px] text-zinc-500 mt-1">
+              Separate multiple artists with commas (e.g. Future, Metro Boomin)
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-zinc-400 mb-1">Album Artist(s)</label>
+            <input
+              value={albumArtist}
+              onChange={(e) => setAlbumArtist(e.target.value)}
+              placeholder="Optional — e.g. The Weeknd (groups collab tracks into 1 album)"
               className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 focus:border-emerald-500 focus:outline-none text-[16px] sm:text-sm text-white transition"
             />
           </div>

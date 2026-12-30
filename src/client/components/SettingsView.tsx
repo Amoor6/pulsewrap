@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Check,
   ChevronDown,
@@ -16,6 +17,7 @@ import {
   Loader2,
   Mic2,
   Plus,
+  RefreshCw,
   Send,
   ShieldCheck,
   Smartphone,
@@ -24,15 +26,18 @@ import {
   Wifi,
   X
 } from 'lucide-react';
-import type { Artist, DeviceInfo, Track } from '../types';
+import type { Artist, DeviceInfo, MprisConfigPayload, StorageOverview, Track } from '../types';
 import {
   clearOfflineAudio,
   clearOfflineCovers,
   getDeviceProfile,
+  getOfflineCacheCapMb,
   getOfflineStorageBreakdown,
   loadLyricsCache,
   removeTrackFromOffline,
+  reportDeviceStorageToServer,
   saveLyricsCache,
+  setOfflineCacheCapMb,
   updateDeviceNickname,
   type OfflineStorageBreakdown
 } from '../offlineDb';
@@ -46,6 +51,7 @@ import {
   getLearnedEndpoints,
   removeCustomEndpoint
 } from '../serverConnection';
+import { CloudStorageCard } from './CloudStorageCard';
 
 interface SettingsPayload {
   settings: {
@@ -59,7 +65,11 @@ interface SettingsPayload {
     enableOnlineEnrichment: boolean;
     annualWrappedMonth: number;
     annualWrappedDay: number;
+    mprisAllowedPlayers?: string[];
+    mprisIgnoreUnknownArtist?: boolean;
+    mprisIgnoreVideoFiles?: boolean;
   };
+  telegramBotTokenSet?: boolean;
   watchedDirs: string[];
   telegram: {
     enabled: boolean;
@@ -76,8 +86,18 @@ interface SettingsPayload {
 function formatBytes(bytes: number): string {
   if (!bytes) return '0 MB';
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+const FORMAT_BAR_COLORS = [
+  'bg-emerald-500',
+  'bg-amber-400',
+  'bg-indigo-400',
+  'bg-cyan-400',
+  'bg-pink-400',
+  'bg-zinc-500'
+];
 
 export function SettingsView({
   artists,
@@ -88,7 +108,8 @@ export function SettingsView({
   onOfflineChanged,
   onReconnect,
   onSyncAllCovers,
-  onNotify
+  onNotify,
+  onSignedOut
 }: {
   artists: Artist[];
   tracks: Track[];
@@ -99,6 +120,7 @@ export function SettingsView({
   onReconnect: () => void;
   onSyncAllCovers: () => Promise<number>;
   onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
+  onSignedOut?: () => void;
 }) {
   const [data, setData] = useState<SettingsPayload | null>(null);
   const [deviceName, setDeviceName] = useState(getDeviceProfile().nickname);
@@ -119,19 +141,42 @@ export function SettingsView({
   const [customEndpoints, setCustomEndpoints] = useState<string[]>(() => getCustomEndpoints());
   const [learnedEndpoints, setLearnedEndpoints] = useState<string[]>(() => getLearnedEndpoints());
 
-  // Offline storage manager state
+  // Offline & cross-device storage manager state
   const [storage, setStorage] = useState<OfflineStorageBreakdown | null>(null);
+  const [storageOverview, setStorageOverview] = useState<StorageOverview | null>(null);
+  const [browserQuota, setBrowserQuota] = useState<{ usage: number; quota: number } | null>(null);
   const [showCachedTracks, setShowCachedTracks] = useState(false);
   const [syncingCovers, setSyncingCovers] = useState(false);
   const [lyricsBatchProgress, setLyricsBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [confirmClearAudio, setConfirmClearAudio] = useState(false);
+  const [cacheCapMb, setCacheCapMb] = useState<number>(() => getOfflineCacheCapMb());
   const [downloadingBackup, setDownloadingBackup] = useState<'sqlite' | 'json' | null>(null);
   const [restoringJson, setRestoringJson] = useState(false);
   const [importingM3u, setImportingM3u] = useState(false);
 
+  // MPRIS player allowlist state
+  const [mprisConfig, setMprisConfig] = useState<MprisConfigPayload | null>(null);
+  const [mprisAllowed, setMprisAllowed] = useState<string[]>([]);
+  const [mprisIgnoreUnknown, setMprisIgnoreUnknown] = useState(true);
+  const [mprisIgnoreVideo, setMprisIgnoreVideo] = useState(true);
+  const [savingMpris, setSavingMpris] = useState(false);
+
   // Artist merge
   const [sourceArtistId, setSourceArtistId] = useState<number>(0);
   const [targetArtistId, setTargetArtistId] = useState<number>(0);
+  const [showHistoryArtistsInMerge, setShowHistoryArtistsInMerge] = useState(false);
+
+  const currentDeviceId = useMemo(() => getDeviceProfile().id, []);
+
+  const mergeableArtists = useMemo(
+    () =>
+      artists.filter((a) =>
+        showHistoryArtistsInMerge
+          ? true
+          : (a.playable_track_count ?? a.track_count) > 0
+      ),
+    [artists, showHistoryArtistsInMerge]
+  );
 
   const trackById = useMemo(() => {
     const m = new Map<number, Track>();
@@ -139,11 +184,46 @@ export function SettingsView({
     return m;
   }, [tracks]);
 
+  const loadStorageOverview = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/storage/overview', { cache: 'no-store' });
+      if (res.ok) {
+        setStorageOverview((await res.json()) as StorageOverview);
+      }
+    } catch {
+      // offline
+    }
+  }, []);
+
   const loadStorage = useCallback(async () => {
     try {
       setStorage(await getOfflineStorageBreakdown());
     } catch {
       // ignore
+    }
+    try {
+      if (navigator.storage?.estimate) {
+        const est = await navigator.storage.estimate();
+        if (typeof est.usage === 'number' && typeof est.quota === 'number' && est.quota > 0) {
+          setBrowserQuota({ usage: est.usage, quota: est.quota });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const loadMprisConfig = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/mpris/config', { cache: 'no-store' });
+      if (!res.ok) return;
+      const json = (await res.json()) as MprisConfigPayload;
+      setMprisConfig(json);
+      setMprisAllowed(json.allowedPlayers || []);
+      setMprisIgnoreUnknown(Boolean(json.ignoreUnknownArtist));
+      setMprisIgnoreVideo(Boolean(json.ignoreVideoFiles));
+    } catch {
+      // offline
     }
   }, []);
 
@@ -165,6 +245,34 @@ export function SettingsView({
     } catch {
       // offline
     }
+  };
+
+  const handleSaveMpris = async () => {
+    setSavingMpris(true);
+    try {
+      const res = await apiFetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mprisAllowedPlayers: mprisAllowed,
+          mprisIgnoreUnknownArtist: mprisIgnoreUnknown,
+          mprisIgnoreVideoFiles: mprisIgnoreVideo
+        })
+      });
+      if (!res.ok) throw new Error('Save failed');
+      await loadMprisConfig();
+      onNotify('success', 'Saved Linux player tracking rules!');
+    } catch {
+      onNotify('error', 'Connect to home Wi-Fi to update player rules.');
+    } finally {
+      setSavingMpris(false);
+    }
+  };
+
+  const toggleMprisPlayer = (key: string) => {
+    setMprisAllowed((prev) =>
+      prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]
+    );
   };
 
   const handleAddCustomEndpoint = (e: React.FormEvent) => {
@@ -193,8 +301,12 @@ export function SettingsView({
 
   useEffect(() => {
     void load();
-    void loadStorage();
-  }, [loadStorage]);
+    void loadStorage().then(async () => {
+      await reportDeviceStorageToServer(true);
+      await loadStorageOverview();
+    });
+    void loadMprisConfig();
+  }, [loadMprisConfig, loadStorage, loadStorageOverview]);
 
   const handleSyncCoversNow = async () => {
     setSyncingCovers(true);
@@ -267,6 +379,8 @@ export function SettingsView({
   const handleRemoveCachedTrack = async (trackId: number) => {
     await removeTrackFromOffline(trackId);
     await loadStorage();
+    await reportDeviceStorageToServer(true);
+    await loadStorageOverview();
     onOfflineChanged();
     onNotify('info', 'Removed track from offline storage');
   };
@@ -275,6 +389,8 @@ export function SettingsView({
     await clearOfflineAudio();
     setConfirmClearAudio(false);
     await loadStorage();
+    await reportDeviceStorageToServer(true);
+    await loadStorageOverview();
     onOfflineChanged();
     onNotify('info', 'Cleared offline audio cache on this device');
   };
@@ -282,6 +398,8 @@ export function SettingsView({
   const handleClearCovers = async () => {
     await clearOfflineCovers();
     await loadStorage();
+    await reportDeviceStorageToServer(true);
+    await loadStorageOverview();
     onNotify('info', 'Cleared offline cover art cache on this device');
   };
 
@@ -407,8 +525,8 @@ export function SettingsView({
         return 'Proxy URL must start with socks5://, http://, or https:// (e.g. socks5://127.0.0.1:1080).';
       }
     }
-    if (allowedUserId.trim() && !/^\d+$/.test(allowedUserId.trim())) {
-      return 'Telegram User ID must contain digits only.';
+    if (allowedUserId.trim() && !/^-?\d+(\s*,\s*-?\d+)*$/.test(allowedUserId.trim())) {
+      return 'Allowed IDs must be digits (comma-separated for multiple, negative IDs allowed for channels like -100...).';
     }
     return null;
   };
@@ -441,6 +559,9 @@ export function SettingsView({
       if (!res.ok) throw new Error('Save failed');
       onNotify('success', 'Settings saved & folders synced!');
       await load();
+      if (botToken.trim()) {
+        setTimeout(() => void load(), 1500);
+      }
       onLibraryChanged();
     } catch {
       onNotify('error', 'Could not reach server — connect to Wi-Fi first.');
@@ -744,42 +865,120 @@ export function SettingsView({
             <span className="inline-flex items-center gap-2 min-w-0">
               <Send className="w-3.5 h-3.5 text-sky-400 shrink-0" />
               <span className="truncate">Optional: Telegram Uploader Bot &amp; Proxy</span>
+              {data?.telegram && (
+                data.telegram.enabled ? (
+                  data.telegram.connected ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-semibold text-emerald-300 shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                      {data.telegram.botUsername ? `@${data.telegram.botUsername}` : 'Connected'}
+                    </span>
+                  ) : data.telegram.lastError ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-rose-500/15 border border-rose-500/30 text-[10px] font-semibold text-rose-300 shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                      Error
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[10px] font-semibold text-amber-300 shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                      Connecting
+                    </span>
+                  )
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-800 border border-zinc-700 text-[10px] font-medium text-zinc-400 shrink-0">
+                    Off
+                  </span>
+                )
+              )}
             </span>
             <ChevronDown className={`w-4 h-4 shrink-0 transition-transform duration-200 ${showBotAccordion ? 'rotate-180' : ''}`} />
           </button>
 
           {showBotAccordion && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 mt-3.5">
-              <div>
-                <label className="block text-xs font-medium text-zinc-400 mb-1">Bot Token</label>
-                <input
-                  type="password"
-                  value={botToken}
-                  onChange={(e) => setBotToken(e.target.value)}
-                  placeholder="Optional..."
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-zinc-400 mb-1">Your Telegram User ID</label>
-                <input
-                  inputMode="numeric"
-                  value={allowedUserId}
-                  onChange={(e) => setAllowedUserId(e.target.value)}
-                  placeholder="Digits only..."
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-zinc-400 mb-1">
-                  Local Proxy URL (e.g. socks5://127.0.0.1:1080)
-                </label>
-                <input
-                  value={proxyUrl}
-                  onChange={(e) => setProxyUrl(e.target.value)}
-                  placeholder="Optional..."
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white"
-                />
+            <div className="space-y-3.5 mt-3.5">
+              {data?.telegram && (
+                <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0 text-zinc-300">
+                      <span className="font-medium">
+                        Status:{' '}
+                        <span
+                          className={
+                            !data.telegram.enabled
+                              ? 'text-zinc-400'
+                              : data.telegram.connected
+                                ? 'text-emerald-300'
+                                : data.telegram.lastError
+                                  ? 'text-rose-300'
+                                  : 'text-amber-300'
+                          }
+                        >
+                          {!data.telegram.enabled
+                            ? 'Disabled'
+                            : data.telegram.connected
+                              ? `Connected${data.telegram.botUsername ? ` (@${data.telegram.botUsername})` : ''}`
+                              : data.telegram.lastError
+                                ? 'Disconnected'
+                                : 'Connecting...'}
+                        </span>
+                      </span>
+                      <span className="text-zinc-500">
+                        Proxy: <span className="text-zinc-300">{data.telegram.usingProxy || 'Direct'}</span>
+                      </span>
+                      <span className="text-zinc-500">
+                        Saved: <span className="text-zinc-300 tabular-nums">{data.telegram.downloadedCount}</span>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void load()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-700 text-[11px] font-medium text-zinc-300 hover:text-white cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Refresh Status
+                    </button>
+                  </div>
+                  {data.telegram.lastError && (
+                    <div className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-rose-500/10 border border-rose-500/25 text-[11px] text-rose-200 break-words">
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{data.telegram.lastError}</span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1">Bot Token</label>
+                  <input
+                    type="password"
+                    value={botToken}
+                    onChange={(e) => setBotToken(e.target.value)}
+                    placeholder="Optional..."
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-zinc-400 mb-1">
+                    Allowed User / Channel IDs
+                  </label>
+                  <input
+                    value={allowedUserId}
+                    onChange={(e) => setAllowedUserId(e.target.value)}
+                    placeholder="e.g. 123456789, -1001234567890"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-zinc-400 mb-1">
+                    Proxy URL for Telegram Bot &amp; Online Covers/Metadata/Lyrics
+                  </label>
+                  <input
+                    value={proxyUrl}
+                    onChange={(e) => setProxyUrl(e.target.value)}
+                    placeholder="socks5://127.0.0.1:1080 or http://127.0.0.1:8080"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white"
+                  />
+                </div>
               </div>
             </div>
           )}
@@ -795,54 +994,249 @@ export function SettingsView({
         </button>
       </form>
 
-      {/* 3. Offline Storage Manager (This Device) */}
+      {/* 3. Storage Across All Devices */}
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-4 min-w-0">
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <HardDrive className="w-4 h-4 text-cyan-400 shrink-0" />
             <h3 className="text-sm sm:text-base font-semibold text-white truncate">
-              Offline Storage Manager
+              Storage Across All Devices
             </h3>
           </div>
           <span className="text-xs font-semibold text-cyan-300 tabular-nums shrink-0">
-            {formatBytes((storage?.audioBytes || 0) + (storage?.coverBytes || 0))} total
+            {storageOverview
+              ? `${formatBytes(storageOverview.server.totalVaultBytes)} vault`
+              : `${formatBytes((storage?.audioBytes || 0) + (storage?.coverBytes || 0))} local`}
           </span>
         </div>
 
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-          <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 min-w-0">
-            <div className="text-[11px] text-zinc-400">Cached Songs</div>
-            <div className="text-base font-bold text-white tabular-nums mt-0.5">
-              {storage?.audioCount ?? 0}
+        {/* Master Music Vault (Server / Laptop) */}
+        {storageOverview && (
+          <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3.5 space-y-3 min-w-0">
+            <div className="flex items-center justify-between gap-2 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <Laptop className="w-4 h-4 text-emerald-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">
+                    Master Vault ({storageOverview.server.hostname})
+                  </div>
+                  <div className="text-[11px] text-zinc-400 truncate">
+                    {storageOverview.server.playableCount} songs •{' '}
+                    {formatBytes(storageOverview.server.totalAudioBytes)} audio
+                    {(storageOverview.server.s3Count ?? 0) > 0 && (
+                      <>
+                        {' '}({formatBytes(storageOverview.server.s3AudioBytes || 0)} S3 /{' '}
+                        {formatBytes(storageOverview.server.localAudioBytes || 0)} local)
+                      </>
+                    )}
+                    {' '}• {formatBytes(storageOverview.server.coverBytes)} covers •{' '}
+                    {formatBytes(storageOverview.server.dbBytes)} DB
+                  </div>
+                </div>
+              </div>
+              <span className="text-sm font-bold text-emerald-300 tabular-nums shrink-0">
+                {formatBytes(storageOverview.server.totalVaultBytes)}
+              </span>
             </div>
-            <div className="text-[11px] text-zinc-500 tabular-nums">
-              {formatBytes(storage?.audioBytes || 0)}
+
+            {storageOverview.server.formats.length > 0 && (
+              <div className="space-y-2">
+                <div className="h-2 w-full rounded-full overflow-hidden flex bg-zinc-900">
+                  {storageOverview.server.formats.map((fmt, idx) => {
+                    const pct =
+                      storageOverview.server.totalAudioBytes > 0
+                        ? Math.max(2, (fmt.bytes / storageOverview.server.totalAudioBytes) * 100)
+                        : 0;
+                    return (
+                      <div
+                        key={fmt.quality}
+                        style={{ width: `${pct}%` }}
+                        className={`${FORMAT_BAR_COLORS[idx % FORMAT_BAR_COLORS.length]} h-full`}
+                        title={`${fmt.quality}: ${fmt.count} songs (${formatBytes(fmt.bytes)})`}
+                      />
+                    );
+                  })}
+                </div>
+                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-zinc-300">
+                  {storageOverview.server.formats.map((fmt, idx) => (
+                    <span key={fmt.quality} className="inline-flex items-center gap-1.5 tabular-nums">
+                      <span
+                        className={`w-2 h-2 rounded-full ${FORMAT_BAR_COLORS[idx % FORMAT_BAR_COLORS.length]}`}
+                      />
+                      <span className="font-semibold text-zinc-200">{fmt.quality}</span>
+                      <span className="text-zinc-400">
+                        {fmt.count} • {formatBytes(fmt.bytes)}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* This Device (Local Offline Cache) */}
+        <div className="space-y-2.5">
+          <div className="text-xs font-semibold text-zinc-300 flex items-center justify-between gap-2">
+            <span>This Device Cache</span>
+            <span className="text-zinc-400 font-normal tabular-nums">
+              {formatBytes((storage?.audioBytes || 0) + (storage?.coverBytes || 0))} used
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 min-w-0">
+              <div className="text-[11px] text-zinc-400">Cached Songs</div>
+              <div className="text-base font-bold text-white tabular-nums mt-0.5">
+                {storage?.audioCount ?? 0}
+              </div>
+              <div className="text-[11px] text-zinc-500 tabular-nums">
+                {formatBytes(storage?.audioBytes || 0)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 min-w-0">
+              <div className="text-[11px] text-zinc-400">Cover Art</div>
+              <div className="text-base font-bold text-white tabular-nums mt-0.5">
+                {storage?.coverCount ?? 0}
+              </div>
+              <div className="text-[11px] text-zinc-500 tabular-nums">
+                {formatBytes(storage?.coverBytes || 0)}
+              </div>
+            </div>
+            <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 min-w-0">
+              <div className="text-[11px] text-zinc-400">Cached Lyrics</div>
+              <div className="text-base font-bold text-white tabular-nums mt-0.5">
+                {storage?.lyricsCount ?? 0}
+              </div>
+              <div className="text-[11px] text-zinc-500">Offline ready</div>
+            </div>
+            <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 min-w-0">
+              <div className="text-[11px] text-zinc-400">Keep Offline</div>
+              <div className="text-base font-bold text-white tabular-nums mt-0.5">
+                {autoOfflineCount}
+              </div>
+              <div className="text-[11px] text-zinc-500">Auto-synced lists</div>
             </div>
           </div>
-          <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 min-w-0">
-            <div className="text-[11px] text-zinc-400">Cover Art</div>
-            <div className="text-base font-bold text-white tabular-nums mt-0.5">
-              {storage?.coverCount ?? 0}
-            </div>
-            <div className="text-[11px] text-zinc-500 tabular-nums">
-              {formatBytes(storage?.coverBytes || 0)}
-            </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <label className="text-xs text-zinc-400" htmlFor="offline-cache-cap">
+              Phone / Device Offline Storage Cap
+            </label>
+            <select
+              id="offline-cache-cap"
+              value={cacheCapMb}
+              onChange={(e) => {
+                const nextMb = Number(e.target.value);
+                setCacheCapMb(nextMb);
+                void setOfflineCacheCapMb(nextMb).then(async ({ evictedCount, freedBytes }) => {
+                  await loadStorage();
+                  onOfflineChanged();
+                  if (evictedCount > 0) {
+                    onNotify(
+                      'info',
+                      `Freed ${formatBytes(freedBytes)} by removing ${evictedCount} oldest offline track(s).`
+                    );
+                  } else {
+                    onNotify(
+                      'success',
+                      nextMb === 0
+                        ? 'Offline storage cap set to Unlimited.'
+                        : `Offline storage cap set to ${nextMb >= 1024 ? `${nextMb / 1024} GB` : `${nextMb} MB`}.`
+                    );
+                  }
+                });
+              }}
+              className="px-3 py-1.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-xs text-white"
+            >
+              <option value={0}>Unlimited (Manual)</option>
+              <option value={250}>250 MB (Light)</option>
+              <option value={500}>500 MB (Balanced)</option>
+              <option value={1024}>1 GB</option>
+              <option value={2048}>2 GB</option>
+            </select>
           </div>
-          <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 min-w-0">
-            <div className="text-[11px] text-zinc-400">Cached Lyrics</div>
-            <div className="text-base font-bold text-white tabular-nums mt-0.5">
-              {storage?.lyricsCount ?? 0}
+
+          {browserQuota && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-[11px] text-zinc-400 tabular-nums">
+                <span>Browser storage estimate</span>
+                <span>
+                  {formatBytes(browserQuota.usage)} / {formatBytes(browserQuota.quota)}
+                </span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-zinc-950 overflow-hidden">
+                <div
+                  className="h-full bg-cyan-400 rounded-full"
+                  style={{
+                    width: `${Math.min(100, Math.max(1, (browserQuota.usage / browserQuota.quota) * 100))}%`
+                  }}
+                />
+              </div>
             </div>
-            <div className="text-[11px] text-zinc-500">Offline ready</div>
-          </div>
-          <div className="rounded-xl bg-zinc-950/70 border border-zinc-800/80 p-3 min-w-0">
-            <div className="text-[11px] text-zinc-400">Keep Offline</div>
-            <div className="text-base font-bold text-white tabular-nums mt-0.5">
-              {autoOfflineCount}
-            </div>
-            <div className="text-[11px] text-zinc-500">Auto-synced lists</div>
-          </div>
+          )}
         </div>
+
+        {/* All Connected Devices Reported Storage */}
+        {storageOverview && storageOverview.devices.length > 0 && (
+          <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+            <div className="text-xs font-semibold text-zinc-300">Connected Devices</div>
+            <div className="space-y-1.5">
+              {storageOverview.devices.map((dev) => {
+                const isThisDevice = dev.id === currentDeviceId;
+                const totalDevBytes =
+                  (dev.offline_audio_bytes || 0) + (dev.offline_cover_bytes || 0);
+                const isPhone =
+                  dev.platform.toLowerCase().includes('ios') ||
+                  dev.platform.toLowerCase().includes('android');
+                const reported = Boolean(dev.storage_reported_at);
+                return (
+                  <div
+                    key={dev.id}
+                    className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-zinc-950/70 border border-zinc-800/70 text-xs min-w-0"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {isPhone ? (
+                        <Smartphone className="w-4 h-4 text-pink-400 shrink-0" />
+                      ) : (
+                        <Laptop className="w-4 h-4 text-emerald-400 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-semibold text-white truncate">{dev.nickname}</span>
+                          {isThisDevice && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-semibold shrink-0">
+                              This device
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-zinc-500 truncate">
+                          {dev.platform}
+                          {dev.storage_reported_at
+                            ? ` • Synced ${new Date(dev.storage_reported_at + (dev.storage_reported_at.endsWith('Z') ? '' : 'Z')).toLocaleDateString()}`
+                            : ' • No offline report yet'}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0 tabular-nums">
+                      {reported ? (
+                        <>
+                          <div className="font-semibold text-cyan-300">
+                            {formatBytes(totalDevBytes)}
+                          </div>
+                          <div className="text-[11px] text-zinc-500">
+                            {dev.offline_track_count || 0} songs
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-[11px] text-zinc-500">—</span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -965,7 +1359,108 @@ export function SettingsView({
         )}
       </div>
 
-      {/* 4. Vault Backup & Export */}
+      {/* 4. Linux Player Tracking (MPRIS Allowlist) */}
+      <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-4 min-w-0">
+        <div className="flex items-center justify-between gap-2 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Activity className="w-4 h-4 text-emerald-400 shrink-0" />
+            <h3 className="text-sm sm:text-base font-semibold text-white truncate">
+              Linux Player Tracking (MPRIS)
+            </h3>
+          </div>
+          <button
+            type="button"
+            disabled={savingMpris || !mprisConfig}
+            onClick={() => void handleSaveMpris()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-500 text-zinc-950 text-xs font-bold hover:bg-emerald-400 disabled:opacity-50 transition cursor-pointer shrink-0"
+          >
+            {savingMpris ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+            Save Rules
+          </button>
+        </div>
+        <p className="text-xs text-zinc-400 leading-relaxed">
+          Only selected apps are logged to your Monitor &amp; Wrapped. Video players, browser courses, and voice notes stay out of your music stats.
+        </p>
+
+        {mprisConfig && (
+          <div className="space-y-3.5">
+            {(() => {
+              const knownKeys = new Set(mprisConfig.knownPlayers.map((p) => p.key));
+              const extraSeen = mprisConfig.seenPlayers.filter((s) => !knownKeys.has(s.key));
+              const musicAndMsg = mprisConfig.knownPlayers.filter(
+                (p) => p.category === 'music' || p.category === 'messenger'
+              );
+              const browserAndVideo = mprisConfig.knownPlayers.filter(
+                (p) => p.category === 'browser' || p.category === 'video'
+              );
+              const renderPill = (key: string, label: string) => {
+                const enabled = mprisAllowed.includes(key);
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => toggleMprisPlayer(key)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                      enabled
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                        : 'bg-zinc-950 border-zinc-800 text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${enabled ? 'bg-emerald-400' : 'bg-zinc-600'}`}
+                    />
+                    <span>{label}</span>
+                  </button>
+                );
+              };
+              return (
+                <>
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Music Players &amp; Telegram
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {musicAndMsg.map((p) => renderPill(p.key, p.label))}
+                    </div>
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+                      Browsers &amp; Video Players (Off by default)
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {browserAndVideo.map((p) => renderPill(p.key, p.label))}
+                      {extraSeen.map((s) => renderPill(s.key, `${s.label} (detected)`))}
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
+
+            <div className="space-y-2 pt-2 border-t border-zinc-800/80">
+              <label className="flex items-start gap-2.5 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mprisIgnoreVideo}
+                  onChange={(e) => setMprisIgnoreVideo(e.target.checked)}
+                  className="mt-0.5 rounded accent-emerald-500 shrink-0"
+                />
+                <span>Ignore video files (.mp4, .mkv, .mov, .avi, #Shorts)</span>
+              </label>
+              <label className="flex items-start gap-2.5 text-xs text-zinc-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={mprisIgnoreUnknown}
+                  onChange={(e) => setMprisIgnoreUnknown(e.target.checked)}
+                  className="mt-0.5 rounded accent-emerald-500 shrink-0"
+                />
+                <span>Ignore untagged / Unknown Artist audio (blocks voice notes &amp; web clips)</span>
+              </label>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 5. Vault Backup & Export */}
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-3.5 min-w-0">
         <div className="flex items-center gap-2.5">
           <Database className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -1039,7 +1534,7 @@ export function SettingsView({
         </div>
       </div>
 
-      {/* 5. Duplicate Artist Merger */}
+      {/* 6. Duplicate Artist Merger */}
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-3.5 min-w-0">
         <div className="flex items-center gap-2.5">
           <GitMerge className="w-4 h-4 text-pink-400 shrink-0" />
@@ -1048,6 +1543,15 @@ export function SettingsView({
         <p className="text-xs text-zinc-400">
           Combine two spellings of the same artist into one unified play count.
         </p>
+        <label className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={showHistoryArtistsInMerge}
+            onChange={(e) => setShowHistoryArtistsInMerge(e.target.checked)}
+            className="rounded accent-pink-500"
+          />
+          <span>Include history-only artists (0 songs in library)</span>
+        </label>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
           <div>
             <label className="block text-xs text-zinc-400 mb-1">Merge From</label>
@@ -1057,9 +1561,9 @@ export function SettingsView({
               className="w-full px-3 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white"
             >
               <option value={0}>Select artist...</option>
-              {artists.map((a) => (
+              {mergeableArtists.map((a) => (
                 <option key={a.id} value={a.id}>
-                  {a.name} ({a.track_count})
+                  {a.name} ({a.playable_track_count ?? a.track_count})
                 </option>
               ))}
             </select>
@@ -1072,7 +1576,7 @@ export function SettingsView({
               className="w-full px-3 py-2.5 rounded-xl bg-zinc-950 border border-zinc-800 text-[16px] sm:text-sm text-white"
             >
               <option value={0}>Select target...</option>
-              {artists.map((a) => (
+              {mergeableArtists.map((a) => (
                 <option key={a.id} value={a.id}>
                   {a.name}
                 </option>
@@ -1089,6 +1593,14 @@ export function SettingsView({
           </button>
         </div>
       </div>
+
+      {/* 7. Cloud Object Storage (ArvanCloud / S3) & VPS Security */}
+      <CloudStorageCard
+        storageOverview={storageOverview}
+        onReloadOverview={() => void loadStorageOverview()}
+        onNotify={onNotify}
+        onSignedOut={onSignedOut}
+      />
     </div>
   );
 }

@@ -1,5 +1,6 @@
 import { db } from './db.js';
 import { loadSettings } from './config.js';
+import { getTrackArtistMap } from './metadata.js';
 
 export type StatsRange = 'today' | '7d' | '30d' | 'year' | 'all';
 
@@ -96,7 +97,6 @@ export function getDashboardStats(range: StatsRange = '30d') {
       SELECT
         COALESCE(SUM(ps.active_seconds), 0) AS total_sec,
         COALESCE(SUM(ps.counted_as_play), 0) AS total_plays,
-        COUNT(DISTINCT t.artist_id) AS unique_artists,
         COUNT(DISTINCT ps.track_id) AS unique_tracks,
         COALESCE(SUM(CASE WHEN ps.was_offline = 1 THEN ps.active_seconds ELSE 0 END), 0) AS offline_sec
       FROM play_sessions ps
@@ -106,10 +106,18 @@ export function getDashboardStats(range: StatsRange = '30d') {
     .get(...params) as {
     total_sec: number;
     total_plays: number;
-    unique_artists: number;
     unique_tracks: number;
     offline_sec: number;
   };
+
+  const uniqueArtistsRow = db
+    .prepare(`
+      SELECT COUNT(DISTINCT ta.artist_id) AS unique_artists
+      FROM play_sessions ps
+      JOIN track_artists ta ON ta.track_id = ps.track_id
+      ${whereClause}
+    `)
+    .get(...params) as { unique_artists: number };
 
   const todayTotals = db
     .prepare(`
@@ -172,8 +180,8 @@ export function getDashboardStats(range: StatsRange = '30d') {
         ROUND(SUM(ps.active_seconds) / 60.0, 1) AS minutes,
         COUNT(DISTINCT ps.track_id) AS track_count
       FROM play_sessions ps
-      JOIN tracks t ON t.id = ps.track_id
-      JOIN artists a ON a.id = t.artist_id
+      JOIN track_artists ta ON ta.track_id = ps.track_id
+      JOIN artists a ON a.id = ta.artist_id
       ${whereClause}
       GROUP BY a.id
       HAVING SUM(ps.active_seconds) > 0
@@ -182,7 +190,7 @@ export function getDashboardStats(range: StatsRange = '30d') {
     `)
     .all(...params);
 
-  const topTracks = db
+  const rawTopTracks = db
     .prepare(`
       SELECT
         t.id,
@@ -190,7 +198,7 @@ export function getDashboardStats(range: StatsRange = '30d') {
         a.name AS artist_name,
         t.cover_path,
         t.duration_sec,
-        t.file_path IS NOT NULL AS has_file,
+        (t.file_path IS NOT NULL OR t.storage_key IS NOT NULL) AS has_file,
         SUM(ps.counted_as_play) AS plays,
         ROUND(SUM(ps.active_seconds) / 60.0, 1) AS minutes
       FROM play_sessions ps
@@ -202,7 +210,16 @@ export function getDashboardStats(range: StatsRange = '30d') {
       ORDER BY plays DESC, minutes DESC
       LIMIT 15
     `)
-    .all(...params);
+    .all(...params) as Array<{
+    id: number;
+    title: string;
+    artist_name: string;
+    cover_path: string | null;
+    duration_sec: number;
+    has_file: number;
+    plays: number;
+    minutes: number;
+  }>;
 
   const topGenres = db
     .prepare(`
@@ -236,7 +253,7 @@ export function getDashboardStats(range: StatsRange = '30d') {
     `)
     .all(...params);
 
-  const recentSessions = db
+  const rawRecentSessions = db
     .prepare(`
       SELECT
         ps.uuid,
@@ -257,7 +274,40 @@ export function getDashboardStats(range: StatsRange = '30d') {
       ORDER BY ps.started_at DESC
       LIMIT 25
     `)
-    .all();
+    .all() as Array<{
+    uuid: string;
+    track_id: number;
+    title: string;
+    artist_name: string;
+    cover_path: string | null;
+    device_nickname: string;
+    player_app: string;
+    started_at: string;
+    active_seconds: number;
+    counted_as_play: number;
+    was_offline: number;
+  }>;
+
+  const trackIdsForNames = Array.from(
+    new Set([...rawTopTracks.map((t) => t.id), ...rawRecentSessions.map((s) => s.track_id)])
+  );
+  const trackArtistMap = trackIdsForNames.length ? getTrackArtistMap(trackIdsForNames) : new Map();
+
+  const topTracks = rawTopTracks.map((t) => {
+    const refs = trackArtistMap.get(t.id);
+    return {
+      ...t,
+      artist_name: refs?.length ? refs.map((r: { name: string }) => r.name).join(', ') : t.artist_name
+    };
+  });
+
+  const recentSessions = rawRecentSessions.map((s) => {
+    const refs = trackArtistMap.get(s.track_id);
+    return {
+      ...s,
+      artist_name: refs?.length ? refs.map((r: { name: string }) => r.name).join(', ') : s.artist_name
+    };
+  });
 
   const rawHourly = db
     .prepare(`
@@ -303,7 +353,7 @@ export function getDashboardStats(range: StatsRange = '30d') {
       rangeMinutes: Math.round((totals.total_sec / 60) * 10) / 10,
       rangeHours: Math.round((totals.total_sec / 3600) * 10) / 10,
       rangePlays: totals.total_plays,
-      uniqueArtists: totals.unique_artists,
+      uniqueArtists: uniqueArtistsRow.unique_artists,
       uniqueTracks: totals.unique_tracks,
       offlinePercent:
         totals.total_sec > 0 ? Math.round((totals.offline_sec / totals.total_sec) * 100) : 0,
@@ -472,7 +522,6 @@ export function getWrappedReport(periodKey = 'all-time') {
       SELECT
         COALESCE(SUM(ps.active_seconds), 0) AS total_sec,
         COALESCE(SUM(ps.counted_as_play), 0) AS total_plays,
-        COUNT(DISTINCT t.artist_id) AS unique_artists,
         COUNT(DISTINCT ps.track_id) AS unique_tracks,
         COUNT(DISTINCT substr(datetime(ps.started_at, 'localtime'), 1, 10)) AS days_listened,
         COALESCE(SUM(CASE WHEN ps.was_offline = 1 THEN ps.active_seconds ELSE 0 END), 0) AS offline_sec
@@ -483,11 +532,19 @@ export function getWrappedReport(periodKey = 'all-time') {
     .get(...params) as {
     total_sec: number;
     total_plays: number;
-    unique_artists: number;
     unique_tracks: number;
     days_listened: number;
     offline_sec: number;
   };
+
+  const uniqueArtistsRow = db
+    .prepare(`
+      SELECT COUNT(DISTINCT ta.artist_id) AS unique_artists
+      FROM play_sessions ps
+      JOIN track_artists ta ON ta.track_id = ps.track_id
+      ${whereSql}
+    `)
+    .get(...params) as { unique_artists: number };
 
   const peakDay = db
     .prepare(`
@@ -513,8 +570,8 @@ export function getWrappedReport(periodKey = 'all-time') {
         ROUND(SUM(ps.active_seconds) / 60.0, 1) AS minutes,
         MIN(substr(datetime(ps.started_at, 'localtime'), 1, 10)) AS first_listened_day
       FROM play_sessions ps
-      JOIN tracks t ON t.id = ps.track_id
-      JOIN artists a ON a.id = t.artist_id
+      JOIN track_artists ta ON ta.track_id = ps.track_id
+      JOIN artists a ON a.id = ta.artist_id
       ${whereSql}
       GROUP BY a.id
       HAVING SUM(ps.active_seconds) > 0
@@ -532,12 +589,13 @@ export function getWrappedReport(periodKey = 'all-time') {
 
   let topArtistFavoriteTrack: { title: string; plays: number } | null = null;
   if (topArtists[0]) {
-    const artistWhere = whereSql ? `${whereSql} AND t.artist_id = ?` : 'WHERE t.artist_id = ?';
+    const artistWhere = whereSql ? `${whereSql} AND ta.artist_id = ?` : 'WHERE ta.artist_id = ?';
     topArtistFavoriteTrack = (db
       .prepare(`
         SELECT t.title, SUM(ps.counted_as_play) AS plays
         FROM play_sessions ps
         JOIN tracks t ON t.id = ps.track_id
+        JOIN track_artists ta ON ta.track_id = t.id
         ${artistWhere}
         GROUP BY t.id
         ORDER BY plays DESC, SUM(ps.active_seconds) DESC
@@ -546,7 +604,7 @@ export function getWrappedReport(periodKey = 'all-time') {
       .get(...params, topArtists[0].id) as { title: string; plays: number } | undefined) || null;
   }
 
-  const topTracks = db
+  const rawTopTracks = db
     .prepare(`
       SELECT
         t.id,
@@ -554,7 +612,7 @@ export function getWrappedReport(periodKey = 'all-time') {
         a.name AS artist_name,
         t.cover_path,
         t.duration_sec,
-        t.file_path IS NOT NULL AS has_file,
+        (t.file_path IS NOT NULL OR t.storage_key IS NOT NULL) AS has_file,
         SUM(ps.counted_as_play) AS plays,
         ROUND(SUM(ps.active_seconds) / 60.0, 1) AS minutes
       FROM play_sessions ps
@@ -577,7 +635,7 @@ export function getWrappedReport(periodKey = 'all-time') {
     minutes: number;
   }>;
 
-  const singleDayObsession = db
+  const rawSingleDayObsession = db
     .prepare(`
       SELECT
         t.id AS track_id,
@@ -607,6 +665,31 @@ export function getWrappedReport(periodKey = 'all-time') {
         minutes_in_day: number;
       }
     | undefined;
+
+  const wrappedTrackIds = Array.from(
+    new Set([
+      ...rawTopTracks.map((t) => t.id),
+      ...(rawSingleDayObsession ? [rawSingleDayObsession.track_id] : [])
+    ])
+  );
+  const wrappedArtistMap = wrappedTrackIds.length ? getTrackArtistMap(wrappedTrackIds) : new Map();
+
+  const topTracks = rawTopTracks.map((t) => {
+    const refs = wrappedArtistMap.get(t.id);
+    return {
+      ...t,
+      artist_name: refs?.length ? refs.map((r: { name: string }) => r.name).join(', ') : t.artist_name
+    };
+  });
+
+  const singleDayObsession = rawSingleDayObsession
+    ? {
+        ...rawSingleDayObsession,
+        artist_name: wrappedArtistMap.get(rawSingleDayObsession.track_id)?.length
+          ? wrappedArtistMap.get(rawSingleDayObsession.track_id)!.map((r: { name: string }) => r.name).join(', ')
+          : rawSingleDayObsession.artist_name
+      }
+    : undefined;
 
   const topGenres = db
     .prepare(`
@@ -700,7 +783,7 @@ export function getWrappedReport(periodKey = 'all-time') {
       totalMinutes,
       totalHours: Math.round((totals.total_sec / 3600) * 10) / 10,
       totalPlays: totals.total_plays,
-      uniqueArtists: totals.unique_artists,
+      uniqueArtists: uniqueArtistsRow.unique_artists,
       uniqueTracks: totals.unique_tracks,
       daysListened: totals.days_listened,
       offlineMinutes,

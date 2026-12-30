@@ -1,9 +1,17 @@
+export interface ArtistRef {
+  id: number;
+  name: string;
+}
+
 export interface Track {
   id: number;
   title: string;
   artist_id: number;
   artist_name: string;
+  artists?: ArtistRef[];
   album: string | null;
+  album_artist?: string | null;
+  album_artists?: ArtistRef[];
   genre: string | null;
   release_year: number | null;
   track_number?: number | null;
@@ -13,6 +21,9 @@ export interface Track {
   cover_path: string | null;
   audio_quality?: string | null;
   source_origin: 'local' | 'telegram' | 'upload' | 'mpris';
+  storage_provider?: 'local' | 's3';
+  on_laptop?: number;
+  laptop_pull_status?: 'pending' | 'downloading' | null;
   is_liked?: number;
   liked_at?: string | null;
   playable: number;
@@ -42,6 +53,7 @@ export interface Artist {
   name: string;
   image_path: string | null;
   track_count: number;
+  playable_track_count?: number;
   play_count: number;
   listened_minutes: number;
 }
@@ -62,6 +74,52 @@ export interface DeviceInfo {
   nickname: string;
   platform: string;
   last_synced_at: string;
+  offline_track_count?: number;
+  offline_audio_bytes?: number;
+  offline_cover_bytes?: number;
+  offline_lyrics_count?: number;
+  storage_reported_at?: string | null;
+}
+
+export interface StorageOverview {
+  ok: boolean;
+  server: {
+    hostname: string;
+    musicDir: string;
+    playableCount: number;
+    totalAudioBytes: number;
+    localCount?: number;
+    localAudioBytes?: number;
+    s3Count?: number;
+    s3AudioBytes?: number;
+    proxyCacheCount?: number;
+    proxyCacheBytes?: number;
+    s3Enabled?: boolean;
+    s3Bucket?: string;
+    s3Endpoint?: string;
+    s3StreamMode?: 'redirect' | 'proxy';
+    s3LastBackupAt?: string;
+    coverCount: number;
+    coverBytes: number;
+    dbBytes: number;
+    totalVaultBytes: number;
+    formats: Array<{ quality: string; count: number; bytes: number }>;
+  };
+  devices: DeviceInfo[];
+}
+
+export interface MprisKnownPlayer {
+  key: string;
+  label: string;
+  category: 'music' | 'messenger' | 'browser' | 'video';
+}
+
+export interface MprisConfigPayload {
+  allowedPlayers: string[];
+  ignoreUnknownArtist: boolean;
+  ignoreVideoFiles: boolean;
+  knownPlayers: MprisKnownPlayer[];
+  seenPlayers: Array<{ key: string; label: string; lastSeenAt: number }>;
 }
 
 export interface LibraryPayload {
@@ -70,6 +128,7 @@ export interface LibraryPayload {
   playlists: Playlist[];
   devices: DeviceInfo[];
   countedReceiptIds?: string[];
+  laptopConnected?: boolean;
 }
 
 export type StatsRange = 'today' | '7d' | '30d' | 'year' | 'all';

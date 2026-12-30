@@ -333,6 +333,35 @@ export async function getOfflineStorageBreakdown(): Promise<OfflineStorageBreakd
   };
 }
 
+let lastStorageReportMs = 0;
+
+export async function reportDeviceStorageToServer(force = false): Promise<void> {
+  if (!navigator.onLine) return;
+  const now = Date.now();
+  if (!force && now - lastStorageReportMs < 30_000) return;
+  lastStorageReportMs = now;
+  try {
+    const breakdown = await getOfflineStorageBreakdown();
+    const res = await apiFetch('/api/devices/storage', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(4000),
+      body: JSON.stringify({
+        device: getDeviceProfile(),
+        storage: {
+          audioCount: breakdown.audioCount,
+          audioBytes: breakdown.audioBytes,
+          coverBytes: breakdown.coverBytes,
+          lyricsCount: breakdown.lyricsCount
+        }
+      })
+    });
+    if (!res.ok) lastStorageReportMs = 0;
+  } catch {
+    lastStorageReportMs = 0;
+  }
+}
+
 // Offline Song Storage (IndexedDB Blobs — Zero internet needed once cached)
 export async function getOfflineTrackIds(): Promise<Set<number>> {
   const db = await getDb();
@@ -351,6 +380,57 @@ export async function getOfflineStorageSummary(): Promise<{ count: number; total
 export async function getOfflineAudioEntry(trackId: number): Promise<OfflineAudioEntry | undefined> {
   const db = await getDb();
   return (await db.get('audioBlobs', trackId)) as OfflineAudioEntry | undefined;
+}
+
+const OFFLINE_CACHE_CAP_KEY = 'pulsewrap_offline_cache_cap_mb';
+
+export function getOfflineCacheCapMb(): number {
+  try {
+    const raw = localStorage.getItem(OFFLINE_CACHE_CAP_KEY);
+    const num = Number(raw || 0);
+    return Number.isFinite(num) && num >= 0 ? Math.round(num) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function enforceOfflineCacheCap(
+  protectTrackId?: number
+): Promise<{ evictedCount: number; freedBytes: number }> {
+  const capMb = getOfflineCacheCapMb();
+  if (capMb <= 0) return { evictedCount: 0, freedBytes: 0 };
+  const capBytes = capMb * 1024 * 1024;
+  const db = await getDb();
+  const all = (await db.getAll('audioBlobs')) as OfflineAudioEntry[];
+  let total = all.reduce((sum, item) => sum + (item.size || 0), 0);
+  if (total <= capBytes) return { evictedCount: 0, freedBytes: 0 };
+
+  const candidates = all
+    .filter((item) => item.trackId !== protectTrackId)
+    .sort((a, b) => (a.downloadedAt || '').localeCompare(b.downloadedAt || ''));
+
+  let evictedCount = 0;
+  let freedBytes = 0;
+  for (const item of candidates) {
+    if (total <= capBytes) break;
+    await db.delete('audioBlobs', item.trackId);
+    total -= item.size || 0;
+    freedBytes += item.size || 0;
+    evictedCount++;
+  }
+  return { evictedCount, freedBytes };
+}
+
+export async function setOfflineCacheCapMb(
+  mb: number
+): Promise<{ evictedCount: number; freedBytes: number }> {
+  const safe = Math.max(0, Math.round(Number(mb) || 0));
+  try {
+    localStorage.setItem(OFFLINE_CACHE_CAP_KEY, String(safe));
+  } catch {
+    // ignore storage errors
+  }
+  return enforceOfflineCacheCap();
 }
 
 export async function downloadTrackForOffline(
@@ -372,6 +452,7 @@ export async function downloadTrackForOffline(
       downloadedAt: new Date().toISOString()
     };
     await db.put('audioBlobs', entry);
+    await enforceOfflineCacheCap(trackId);
   }
 
   // Best-effort companion caching: cover art, artist portrait, and lyrics

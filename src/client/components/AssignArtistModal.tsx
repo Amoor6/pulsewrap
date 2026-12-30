@@ -20,7 +20,12 @@ export function AssignArtistModal({
   const [error, setError] = useState<string | null>(null);
 
   const realArtists = useMemo(
-    () => artists.filter((a) => a.name.toLowerCase() !== 'unknown artist'),
+    () =>
+      artists.filter(
+        (a) =>
+          a.name.toLowerCase() !== 'unknown artist' &&
+          (a.playable_track_count ?? a.track_count) > 0
+      ),
     [artists]
   );
 
@@ -113,7 +118,7 @@ export function AssignArtistModal({
                 Create &ldquo;{query.trim()}&rdquo;
               </div>
               <div className="text-[11px] text-emerald-200/70">
-                New artist profile (auto-fetches cover if online)
+                Creates or reconnects to artist profile (keeps past Monitor history)
               </div>
             </div>
             <Plus className="w-4 h-4 text-emerald-300 shrink-0" />
@@ -130,7 +135,10 @@ export function AssignArtistModal({
             </p>
           ) : (
             filtered.map((artist) => {
-              const isCurrent = artist.id === track.artist_id;
+              const isCurrent =
+                artist.id === track.artist_id ||
+                Boolean(track.artists?.some((ta) => ta.id === artist.id));
+              const songCount = artist.playable_track_count ?? artist.track_count;
               return (
                 <button
                   key={artist.id}
@@ -151,7 +159,7 @@ export function AssignArtistModal({
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-semibold text-white truncate">{artist.name}</div>
                     <div className="text-[11px] text-zinc-400">
-                      {artist.track_count} {artist.track_count === 1 ? 'song' : 'songs'}
+                      {songCount} {songCount === 1 ? 'song' : 'songs'}
                     </div>
                   </div>
                   {isCurrent && <Check className="w-4 h-4 text-emerald-400 shrink-0" />}

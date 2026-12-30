@@ -12,6 +12,9 @@ if ('serviceWorker' in navigator) {
   };
   updateWorker();
   window.addEventListener('online', updateWorker);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') updateWorker();
+  });
 }
 
 ReactDOM.createRoot(document.getElementById('root')!).render(

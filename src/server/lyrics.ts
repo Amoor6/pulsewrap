@@ -1,4 +1,5 @@
 import { db } from './db.js';
+import { proxyFetchJson } from './net.js';
 
 export interface LyricsCandidate {
   id: number;
@@ -81,12 +82,7 @@ export async function searchLrclib(params: {
   if (!qs.toString()) return [];
 
   try {
-    const res = await fetch(`https://lrclib.net/api/search?${qs.toString()}`, {
-      headers: LRCLIB_HEADERS,
-      signal: AbortSignal.timeout(5500)
-    });
-    if (!res.ok) return [];
-    const data = (await res.json()) as Array<{
+    const res = await proxyFetchJson<Array<{
       id: number;
       trackName?: string;
       artistName?: string;
@@ -95,7 +91,12 @@ export async function searchLrclib(params: {
       instrumental?: boolean;
       plainLyrics?: string | null;
       syncedLyrics?: string | null;
-    }>;
+    }>>(`https://lrclib.net/api/search?${qs.toString()}`, {
+      headers: LRCLIB_HEADERS,
+      timeoutMs: 5500
+    });
+    if (!res.ok || !res.data) return [];
+    const data = res.data;
     if (!Array.isArray(data)) return [];
     return data
       .filter((item) => Boolean(item.syncedLyrics || item.plainLyrics))
@@ -162,15 +163,15 @@ export async function autoFetchTrackLyrics(trackId: number): Promise<TrackLyrics
       if (track.album) qs.set('album_name', track.album);
       if (track.duration_sec > 5) qs.set('duration', String(Math.round(track.duration_sec)));
 
-      const res = await fetch(`https://lrclib.net/api/get?${qs.toString()}`, {
+      const res = await proxyFetchJson<{
+        plainLyrics?: string | null;
+        syncedLyrics?: string | null;
+      }>(`https://lrclib.net/api/get?${qs.toString()}`, {
         headers: LRCLIB_HEADERS,
-        signal: AbortSignal.timeout(4500)
+        timeoutMs: 4500
       });
-      if (res.ok) {
-        const hit = (await res.json()) as {
-          plainLyrics?: string | null;
-          syncedLyrics?: string | null;
-        };
+      if (res.ok && res.data) {
+        const hit = res.data;
         if (hit.syncedLyrics || hit.plainLyrics) {
           saveTrackLyrics(trackId, hit.plainLyrics || null, hit.syncedLyrics || null, 'lrclib');
           return {

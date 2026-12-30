@@ -7,6 +7,109 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { listenedSeconds } from '../src/client/listeningClock.ts';
+import { normalizeMtprotoSecret, parseProxyLinks } from '../src/server/tg-proxy-parser.ts';
+import { extractSongNames } from '../src/server/song-list-parser.ts';
+import { parseSpotifyCsv, parseSpotifyEmbedHtml } from '../src/server/spotify-parser.ts';
+import {
+  DEFAULT_MPRIS_ALLOWED_PLAYERS,
+  shouldTrackMprisPlayback
+} from '../src/server/mpris-filter.ts';
+
+// MPRIS strict allowlist & video/untagged filter unit checks
+const mprisCfg = {
+  allowedPlayers: DEFAULT_MPRIS_ALLOWED_PLAYERS,
+  ignoreUnknownArtist: true,
+  ignoreVideoFiles: true
+};
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'spotify', artist: 'The Weeknd', title: 'Starboy', config: mprisCfg }).allowed, true);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'io.bassi.Amberol', artist: 'Future', title: 'Mask Off', config: mprisCfg }).allowed, true);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'org.telegram.desktop', artist: 'The Weeknd', title: 'Reminder', config: mprisCfg }).allowed, true);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'org.telegram.desktop', artist: 'Unknown Artist', title: 'Voice message', config: mprisCfg }).allowed, false);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'omaview', artist: 'Unknown Artist', title: '5. Setting Up MySQL.mp4', config: mprisCfg }).allowed, false);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'Mpris_b81eae69d2bb4b2eb96e2edbbfa6b0b0', artist: 'Unknown Artist', title: 'Streamtape.mp4', config: mprisCfg }).allowed, false);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'chromium.instance123', artist: 'Hoodadk4', title: 'K4 $HIT', config: mprisCfg }).allowed, false);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'chromium.instance123', artist: 'PulseWrap', title: 'Song', album: 'Album • PulseWrap', config: { ...mprisCfg, allowedPlayers: ['chromium'] } }).allowed, false);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'chromium.instance123', artist: 'Avi Grondin', title: 'Video #Shorts', config: { ...mprisCfg, allowedPlayers: ['chromium'] } }).allowed, false);
+assert.equal(shouldTrackMprisPlayback({ playerRaw: 'vlc', artist: 'Artist', title: 'clip.mp4', config: { ...mprisCfg, allowedPlayers: ['vlc'] } }).allowed, false);
+
+// Spotify playlist parser unit checks (embed __NEXT_DATA__ HTML + Exportify CSV)
+const spotifyEmbedHtml = `<html><head><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+  props: {
+    pageProps: {
+      state: {
+        data: {
+          entity: {
+            name: 'Late Night Drive',
+            trackList: [
+              { title: 'Nightcall', subtitle: 'Kavinsky', uri: 'spotify:track:0U0ldCRmgCqhVvD6ksG63j', duration: 258000 },
+              { title: 'Instant Crush', subtitle: 'Daft Punk, Julian Casablancas', uri: 'spotify:track:2cGxRwrMyEAp8dEbuZaVv6', duration: 337000 }
+            ]
+          }
+        }
+      }
+    }
+  }
+})}</script></head></html>`;
+const embedParsed = parseSpotifyEmbedHtml(spotifyEmbedHtml);
+assert.equal(embedParsed.playlistName, 'Late Night Drive');
+assert.equal(embedParsed.tracks.length, 2);
+assert.equal(embedParsed.tracks[0].query, 'Kavinsky - Nightcall');
+assert.equal(embedParsed.tracks[0].spotifyUrl, 'https://open.spotify.com/track/0U0ldCRmgCqhVvD6ksG63j');
+assert.equal(embedParsed.tracks[1].query, 'Daft Punk - Instant Crush');
+
+const spotifyCsvSample = [
+  'Track URI,Track Name,Artist Name(s),Duration (ms)',
+  'spotify:track:1111111111111111111111,"Alpha","Test Artist",33000',
+  'spotify:track:2222222222222222222222,"Hello, World","Artist A; Artist B",210000'
+].join('\n');
+const csvParsed = parseSpotifyCsv(spotifyCsvSample, 'late_night_drive.csv');
+assert.equal(csvParsed.playlistName, 'Late Night Drive');
+assert.equal(csvParsed.tracks[0].query, 'Test Artist - Alpha');
+assert.equal(csvParsed.tracks[1].query, 'Artist A - Hello, World');
+assert.equal(csvParsed.tracks[1].spotifyUrl, 'https://open.spotify.com/track/2222222222222222222222');
+
+// Song list extractor unit checks (Telegram JSON/HTML, M3U, plain text)
+const tgJsonSample = JSON.stringify({
+  messages: [
+    { media_type: 'audio_file', performer: 'Daft Punk', title: 'Instant Crush' },
+    { media_type: 'audio_file', file: 'files/Radiohead - Creep.mp3' },
+    { text: 'Not a song line' },
+    { media_type: 'audio_file', performer: 'Daft Punk', title: 'Instant Crush' }
+  ]
+});
+assert.deepEqual(extractSongNames(tgJsonSample, 'result.json'), [
+  'Daft Punk - Instant Crush',
+  'Radiohead - Creep'
+]);
+const tgHtmlSample = `
+  <div class="media_wrap"><a href="files/Pink Floyd - Time.flac"></a></div>
+  <div class="title bold">Coldplay - Yellow (Official Audio)</div>
+`;
+const htmlParsed = extractSongNames(tgHtmlSample, 'messages.html');
+assert.ok(htmlParsed.includes('Pink Floyd - Time') && htmlParsed.includes('Coldplay - Yellow'));
+const m3uSample = '#EXTM3U\n#EXTINF:200,Arctic Monkeys - Do I Wanna Know\n/music/track.mp3\n';
+assert.deepEqual(extractSongNames(m3uSample, 'favs.m3u8'), ['Arctic Monkeys - Do I Wanna Know']);
+assert.deepEqual(
+  extractSongNames('1. Test Artist - Alpha.mp3\n- Muse - Starlight @MusicChannel\n'),
+  ['Test Artist - Alpha', 'Muse - Starlight']
+);
+
+// MTProto / SOCKS proxy parser unit checks
+const hexSecret = 'ee00000000000000000000000000000000676f6f676c652e636f6d';
+assert.equal(normalizeMtprotoSecret(hexSecret.toUpperCase()), hexSecret);
+const b64Secret = '7gAAAAAAAAAAAAAAAAAAAABnb29nbGUuY29t';
+assert.ok(normalizeMtprotoSecret(b64Secret)?.startsWith('ee'), 'base64url Fake-TLS decodes to ee hex');
+const multiProxies = parseProxyLinks(`
+  Server 1: tg://proxy?server=1.2.3.4&port=443&secret=${hexSecret}
+  Server 2: https://t.me/proxy?server=5.6.7.8&port=8443&secret=${b64Secret}
+  Dup 1: tg://proxy?server=1.2.3.4&port=443&secret=${hexSecret}
+  Socks: socks5://user:pass@127.0.0.1:1080
+`);
+assert.equal(multiProxies.length, 3, 'multi-link parse deduplicates and keeps mtproto + socks5');
+assert.equal(multiProxies[0].kind, 'mtproto');
+assert.equal(multiProxies[1].kind, 'mtproto');
+assert.equal(multiProxies[1].secret?.startsWith('ee'), true);
+assert.equal(multiProxies[2].kind, 'socks5');
 
 const sample = (position, now, rate = 1) => ({ position, now, rate });
 assert.equal(listenedSeconds(sample(10, 0), sample(24, 14000)), 14, 'throttled background timers');
@@ -435,6 +538,253 @@ try {
   })()`);
   assert.equal(arrowDownPrevented, false, 'Plain ArrowDown must not be hijacked on PC');
   console.log('Passed Wave 3 lyrics sync offset, 24h/weekday Monitor stats, and PC ArrowDown scrolling.');
+
+  // Regression tests: upload filename collision & dedup, settings masking & validation, delete preserves play stats
+  const wavA = wave(5);
+  const wavB = wave(6);
+  const uploadCollision = async (buf) => {
+    const fd = new FormData();
+    fd.append('files', new Blob([buf], { type: 'audio/wav' }), 'collision.wav');
+    const res = await fetch(`${origin}/api/library/upload`, { method: 'POST', body: fd });
+    assert.equal(res.status, 200, 'upload collision.wav HTTP 200');
+    return res.json();
+  };
+  const up1 = await uploadCollision(wavA);
+  const up2 = await uploadCollision(wavB);
+  const up3 = await uploadCollision(wavA);
+  assert.equal(up1.trackIds.length, 1);
+  assert.equal(up2.trackIds.length, 1);
+  assert.notEqual(up1.trackIds[0], up2.trackIds[0], 'distinct files sharing filename must not overwrite');
+  assert.equal(up3.trackIds[0], up1.trackIds[0], 're-uploading identical content must deduplicate');
+
+  const maskedPlaceholder = '••••••••';
+  const savedWithToken = await api('/api/settings', { telegramBotToken: '123456:DUMMY_TEST_TOKEN' }, 'PUT');
+  assert.equal(savedWithToken.settings.telegramBotToken, maskedPlaceholder);
+  assert.equal(savedWithToken.telegramBotTokenSet, true);
+  const readSettings = await api('/api/settings');
+  assert.equal(readSettings.settings.telegramBotToken, maskedPlaceholder);
+  assert.equal(readSettings.telegramBotTokenSet, true);
+  const preservedToken = await api('/api/settings', {
+    telegramBotToken: maskedPlaceholder,
+    annualWrappedDay: 2
+  }, 'PUT');
+  assert.equal(preservedToken.settings.telegramBotToken, maskedPlaceholder);
+  assert.equal(preservedToken.telegramBotTokenSet, true);
+  assert.equal(preservedToken.settings.annualWrappedDay, 2);
+  const badDirRes = await fetch(`${origin}/api/settings`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ musicDir: '/' })
+  });
+  assert.equal(badDirRes.status, 400, 'musicDir "/" must be rejected');
+  const clearedToken = await api('/api/settings', { telegramBotToken: '' }, 'PUT');
+  assert.equal(clearedToken.settings.telegramBotToken, '');
+  assert.equal(clearedToken.telegramBotTokenSet, false);
+
+  const playsBeforeDelete = (await api('/api/stats?range=all')).summary.rangePlays;
+  const delTrackRes = await api(`/api/tracks/${bravo}`, undefined, 'DELETE');
+  assert.equal(delTrackRes.preservedHistory, true, 'deleting played track must preserve history');
+  const libAfterDelete = await api('/api/library');
+  const bravoAfter = libAfterDelete.tracks.find(({ id }) => id === bravo);
+  assert.ok(bravoAfter, 'played track row retained for stats');
+  assert.equal(bravoAfter.playable, 0, 'deleted played track marked non-playable');
+  assert.equal(
+    (await api('/api/stats?range=all')).summary.rangePlays,
+    playsBeforeDelete,
+    'Wrapped/Monitor play count must remain intact after track delete'
+  );
+  console.log('Passed upload collision/dedup, settings token masking & validation, and history-preserving track delete.');
+
+  // Telegram Music Hub API smoke checks (without starting TDLib login)
+  const tgInitial = await api('/api/tg/status');
+  assert.equal(tgInitial.configured, false);
+  assert.equal(tgInitial.authState, 'unconfigured');
+  const importedTg = await api('/api/tg/proxies/import', {
+    text: `tg://proxy?server=1.2.3.4&port=443&secret=${hexSecret}\nhttps://t.me/proxy?server=5.6.7.8&port=8443&secret=${b64Secret}`,
+    activate: true
+  });
+  assert.equal(importedTg.added, 2);
+  assert.equal(importedTg.activeProxyId, importedTg.proxies[0].id, 'import activates first proxy');
+  const tgAfterProxies = await api('/api/tg/status');
+  assert.equal(tgAfterProxies.config.proxies.length, 2);
+  // Import existing second proxy with activate: true switches activeProxyId
+  const switchedTg = await api('/api/tg/proxies/import', {
+    text: `https://t.me/proxy?server=5.6.7.8&port=8443&secret=${b64Secret}`,
+    activate: true
+  });
+  assert.equal(switchedTg.activeProxyId, tgAfterProxies.config.proxies[1].id, 're-importing switches active proxy');
+  // Update first proxy link in place
+  const updatedTg = await api(`/api/tg/proxies/${tgAfterProxies.config.proxies[0].id}`, {
+    text: `tg://proxy?server=9.9.9.9&port=9443&secret=${hexSecret}`,
+    activate: true
+  }, 'PUT');
+  const editedProxy = updatedTg.config.proxies.find((p) => p.id === tgAfterProxies.config.proxies[0].id);
+  assert.equal(editedProxy.server, '9.9.9.9');
+  assert.equal(editedProxy.port, 9443);
+  assert.equal(updatedTg.config.activeProxyId, editedProxy.id);
+  // Replace all replaces old list cleanly
+  const replacedTg = await api('/api/tg/proxies/import', {
+    text: `tg://proxy?server=10.20.30.40&port=443&secret=${hexSecret}`,
+    replace: true
+  });
+  assert.equal(replacedTg.total, 1);
+  assert.equal(replacedTg.proxies[0].server, '10.20.30.40');
+  assert.equal(replacedTg.activeProxyId, replacedTg.proxies[0].id);
+  const tgMasked = await api('/api/tg/config', { apiId: 0, apiHash: 'secret_hash_value' }, 'PUT');
+  assert.equal(tgMasked.config.apiHash, '••••••••');
+  assert.equal(tgMasked.config.apiHashSet, true);
+  assert.equal(tgMasked.configured, false, 'apiId=0 keeps TDLib unstarted in test fixture');
+  console.log('Passed Telegram Music Hub proxy parsing/import/update/replace and API hash masking.');
+
+  // Direct Proxy Downloader API smoke tests
+  const dlStatus = await api('/api/downloader/status');
+  assert.equal(dlStatus.ok, true);
+  assert.ok(Array.isArray(dlStatus.detectedProxies));
+  const exported = await api('/api/downloader/export-names');
+  assert.equal(exported.ok, true);
+  assert.ok(exported.items.length >= 1, 'exported library names include playable tracks');
+  const extractedRes = await api('/api/downloader/extract', {
+    content: 'Test Artist - Alpha\nBrand New Artist - Missing Song',
+    filename: 'songs.txt'
+  });
+  assert.equal(extractedRes.total, 2);
+  assert.equal(extractedRes.items[0].alreadyInLibrary, true);
+  assert.equal(extractedRes.items[1].alreadyInLibrary, false);
+  console.log('Passed Direct Proxy Downloader status, library export, and song-list extraction.');
+
+  // Spotify Playlist -> Telegram extract & auto-sync playlist API tests
+  const spExtracted = await api('/api/spotify/extract', {
+    csv: [
+      'Track URI,Track Name,Artist Name(s)',
+      'spotify:track:1111111111111111111111,Alpha,Test Artist',
+      'spotify:track:3333333333333333333333,Missing Track,Other Artist'
+    ].join('\n'),
+    filename: 'late_night_drive.csv'
+  });
+  assert.equal(spExtracted.playlistName, 'Late Night Drive');
+  assert.equal(spExtracted.total, 2);
+  assert.equal(spExtracted.inLibraryCount, 1);
+  assert.equal(spExtracted.missingCount, 1);
+  assert.equal(spExtracted.tracks[0].alreadyInLibrary, true);
+  assert.equal(spExtracted.tracks[1].alreadyInLibrary, false);
+  const spSynced = await api('/api/spotify/sync-playlist', {
+    name: spExtracted.playlistName,
+    tracks: spExtracted.tracks
+  });
+  assert.equal(spSynced.matched, 1);
+  assert.equal(spSynced.missing, 1);
+  console.log('Passed Spotify playlist extractor (embed HTML + Exportify CSV) and PulseWrap playlist sync.');
+
+  // Multi-artist splitting unit check inside isolated fixture (uses fixture/data/pulsewrap.db)
+  const { execFileSync } = await import('node:child_process');
+  const splitOut = execFileSync(
+    process.execPath,
+    ['--import', 'tsx', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { splitArtistNames } from './src/server/metadata.ts';
+      assert.deepEqual(splitArtistNames('Future, Metro Boomin'), ['Future', 'Metro Boomin']);
+      assert.deepEqual(splitArtistNames('The Weeknd & Daft Punk'), ['The Weeknd', 'Daft Punk']);
+      assert.deepEqual(splitArtistNames('Future/ Metro Boomin'), ['Future', 'Metro Boomin']);
+      assert.deepEqual(splitArtistNames('Drake feat. Travis Scott'), ['Drake', 'Travis Scott']);
+      assert.deepEqual(splitArtistNames('Razmik Amyan, Razmik Amyan, Razmik Amyan'), ['Razmik Amyan']);
+      assert.deepEqual(splitArtistNames('Tyler, The Creator'), ['Tyler, The Creator']);
+      assert.deepEqual(splitArtistNames('AC/DC'), ['AC/DC']);
+      assert.deepEqual(splitArtistNames('Simon & Garfunkel'), ['Simon & Garfunkel']);
+      assert.deepEqual(splitArtistNames('XXXTentacion'), ['XXXTentacion']);
+      assert.deepEqual(splitArtistNames('Lil Nas X'), ['Lil Nas X']);
+      console.log('OK');
+    `],
+    { cwd: fixture, encoding: 'utf8' }
+  );
+  assert.ok(splitOut.includes('OK'), 'splitArtistNames unit checks passed');
+
+  // Multi-artist track credit, bulk PATCH /api/albums, ghost artist playable_track_count, MPRIS filter & storage overview
+  await api(`/api/tracks/${alpha}`, {
+    artistName: 'Test Artist, Second Artist',
+    album: 'Joint Test Album',
+    albumArtist: 'Test Artist, Second Artist'
+  }, 'PATCH');
+  const libMulti = await api('/api/library');
+  const alphaMulti = libMulti.tracks.find(({ id }) => id === alpha);
+  assert.equal(alphaMulti.artists.length, 2, 'multi-artist track links 2 artists');
+  assert.equal(alphaMulti.album_artists.length, 2, 'joint album links 2 album artists');
+
+  const statsBeforeCollab = await api('/api/stats?range=all');
+  const playsBeforeCollab = statsBeforeCollab.summary.rangePlays;
+  const firstArtistBefore = statsBeforeCollab.topArtists.find((a) => a.name === 'Test Artist')?.plays || 0;
+  const secondArtistBefore = statsBeforeCollab.topArtists.find((a) => a.name === 'Second Artist')?.plays || 0;
+
+  await api('/api/sessions/sync', {
+    device: { id: 'collab-test-dev', nickname: 'Collab Phone', platform: 'iOS PWA' },
+    sessions: [{
+      uuid: 'collab-single-play-1',
+      trackId: alpha,
+      startedAt: new Date().toISOString(),
+      endedAt: new Date().toISOString(),
+      activeSeconds: 45,
+      wasOffline: false
+    }]
+  });
+  const statsAfterCollab = await api('/api/stats?range=all');
+  assert.equal(statsAfterCollab.summary.rangePlays, playsBeforeCollab + 1, 'overall total counts collab play ONCE');
+  assert.equal(statsAfterCollab.topArtists.find((a) => a.name === 'Test Artist').plays, firstArtistBefore + 1, 'first artist gets full +1 play');
+  assert.equal(statsAfterCollab.topArtists.find((a) => a.name === 'Second Artist').plays, secondArtistBefore + 1, 'second artist gets full +1 play');
+
+  const wrappedCollab = await api('/api/wrapped?period=all-time');
+  assert.equal(wrappedCollab.totals.totalPlays, playsBeforeCollab + 1, 'wrapped total counts collab play ONCE');
+  assert.equal(wrappedCollab.topArtists.find((a) => a.name === 'Second Artist')?.plays, secondArtistBefore + 1, 'wrapped credits second artist');
+
+  // Bulk Edit Album: move album owner to Test Artist only while keeping track credits
+  const albumPatch = await api('/api/albums', {
+    trackIds: [alpha],
+    album: 'Joint Test Album',
+    albumArtistNames: ['Test Artist'],
+    releaseYear: 2025,
+    updateTrackArtists: false
+  }, 'PATCH');
+  assert.equal(albumPatch.updated, 1);
+  const libAfterAlbumPatch = await api('/api/library');
+  const alphaAfterAlbum = libAfterAlbumPatch.tracks.find(({ id }) => id === alpha);
+  assert.equal(alphaAfterAlbum.album_artist, 'Test Artist');
+  assert.equal(alphaAfterAlbum.album_artists.length, 1);
+  assert.equal(alphaAfterAlbum.artists.length, 2, 'guest/co-artist track credit preserved when updateTrackArtists=false');
+
+  // Verify deleted played track (alpha) preserves history-only artist with playable_track_count === 0
+  const libForGhost = await api('/api/library');
+  assert.ok(typeof libForGhost.artists[0].playable_track_count === 'number');
+  const delAlpha = await api(`/api/tracks/${alpha}`, undefined, 'DELETE');
+  assert.equal(delAlpha.preservedHistory, true, 'deleting played multi-artist track preserves history');
+  const libGhostCheck = await api('/api/library');
+  const ghostSecond = libGhostCheck.artists.find((a) => a.name === 'Second Artist');
+  assert.ok(ghostSecond, 'history-only co-artist row retained');
+  assert.equal(ghostSecond.playable_track_count, 0, 'removed artist has playable_track_count=0');
+  assert.ok((await api('/api/stats?range=all')).topArtists.some((a) => a.name === 'Second Artist'), 'removed artist history preserved in Monitor');
+
+  // MPRIS server-side filtering
+  const blockedMpris = await api('/api/mpris/session', {
+    device: { id: 'mpris-test', nickname: 'Linux Test', platform: 'Linux MPRIS' },
+    session: { uuid: 'mpris-bad-1', artist: 'Unknown Artist', title: '1. Course.mp4', playerApp: 'Omaview', startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), activeSeconds: 60 }
+  });
+  assert.equal(blockedMpris.ignored, true, 'Omaview video session ignored server-side');
+  const allowedMpris = await api('/api/mpris/session', {
+    device: { id: 'mpris-test', nickname: 'Linux Test', platform: 'Linux MPRIS' },
+    session: { uuid: 'mpris-good-1', artist: 'Test Artist', title: 'Alpha', playerApp: 'Spotify', startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), activeSeconds: 60 }
+  });
+  assert.ok(!allowedMpris.ignored, 'Spotify music session accepted server-side');
+
+  // Device storage reporting & server vault overview
+  await api('/api/devices/storage', {
+    device: { id: 'iphone-test', nickname: 'Test iPhone', platform: 'iOS PWA' },
+    storage: { audioCount: 2, audioBytes: 1234567, coverBytes: 45678, lyricsCount: 1 }
+  });
+  const storageOverview = await api('/api/storage/overview');
+  assert.equal(storageOverview.ok, true);
+  assert.ok(storageOverview.server.totalAudioBytes > 0, 'server reports master vault audio bytes');
+  assert.ok(Array.isArray(storageOverview.server.formats) && storageOverview.server.formats.length >= 1);
+  const reportedPhone = storageOverview.devices.find((d) => d.id === 'iphone-test');
+  assert.equal(reportedPhone.offline_track_count, 2);
+  assert.equal(reportedPhone.offline_audio_bytes, 1234567);
+  console.log('Passed multi-artist splitting/stats, bulk album edit, ghost artist hiding, MPRIS filter, and cross-device storage overview.');
 } finally {
   db?.close();
   for (const socket of sockets) socket.close();
