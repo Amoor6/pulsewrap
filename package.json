@@ -12,6 +12,7 @@
     "check:tracking": "npm run build && node scripts/check-tracking.mjs",
     "tracker": "node --import tsx src/tracker/mpris-daemon.ts",
     "sync:laptop": "node --import tsx src/tracker/laptop-sync.ts",
+    "deploy:vps": "bash scripts/deploy-malidan.sh",
     "setup:https": "bash scripts/setup-https.sh"
   },
   "dependencies": {
