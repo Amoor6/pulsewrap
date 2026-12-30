@@ -98,6 +98,7 @@ import {
   apiUrl,
   discoverServerConnection,
   getActiveConnectionLabel,
+  isPublicDomainHost,
   onAuthRequired
 } from './serverConnection';
 import { AlbumsView } from './components/AlbumsView';
@@ -435,6 +436,8 @@ export function App() {
       }
       setAuthLocked(false);
       setAuthOfflineBypass(false);
+      offlineRef.current = false;
+      setIsOnline(true);
       setLoginPassword('');
       void loadLibrary();
       setStatsRefreshCounter((count) => count + 1);
@@ -2083,16 +2086,23 @@ export function App() {
           setIsPlaying(false);
           if (currentTrackId) {
             if (!offlineIds.has(currentTrackId)) {
-              offlineRef.current = true;
-              setIsOnline(false);
-              notify(
-                'info',
-                'Home server unreachable (LTE/offline) — switch to Offline filter to play downloaded songs.'
-              );
+              if (!navigator.onLine) {
+                offlineRef.current = true;
+                setIsOnline(false);
+                notify(
+                  'info',
+                  'Device is offline — switch to Offline filter to play downloaded songs.'
+                );
+              } else {
+                notify(
+                  'error',
+                  'Could not play this track right now — checking connection...'
+                );
+                void checkServerConnection();
+              }
             } else {
-              notify('error', 'Could not play cached track — try re-downloading on home Wi-Fi.');
+              notify('error', 'Could not play cached track — try re-downloading.');
             }
-            void loadLibrary();
           }
         }}
       />
@@ -2210,7 +2220,9 @@ export function App() {
               <WifiOff className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5 sm:mt-0" />
               <div className="min-w-0">
                 <div className="text-xs font-bold text-cyan-200">
-                  Offline Mode — Not connected to home Wi-Fi
+                  {isPublicDomainHost()
+                    ? 'Offline Mode — Server unreachable'
+                    : 'Offline Mode — Not connected to home Wi-Fi'}
                 </div>
                 <div className="text-[11px] text-cyan-100/75 leading-snug">
                   {offlineSummary.count > 0

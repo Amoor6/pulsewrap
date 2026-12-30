@@ -46,6 +46,28 @@ function isLocalhostPage(): boolean {
   return h === '127.0.0.1' || h === 'localhost' || h === '::1';
 }
 
+export function isPublicDomainHost(hostname: string = window.location.hostname): boolean {
+  const h = hostname.trim().toLowerCase();
+  if (!h || h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local')) {
+    return false;
+  }
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (
+      a === 127 ||
+      a === 10 ||
+      a === 100 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function readUrlList(key: string): string[] {
   try {
     const raw = localStorage.getItem(key);
@@ -79,6 +101,9 @@ export function describeOrigin(originUrl: string): string {
     }
     if (host.startsWith('100.')) {
       return 'Tailscale';
+    }
+    if (isPublicDomainHost(host)) {
+      return 'Cloud';
     }
     if (originUrl === window.location.origin) {
       return 'Home Wi-Fi';
@@ -188,7 +213,7 @@ export function removeCustomEndpoint(url: string): void {
 }
 
 function learnEndpointsFromHealth(health: HealthProbePayload): void {
-  if (isLocalhostPage()) return;
+  if (isLocalhostPage() || isPublicDomainHost(window.location.hostname)) return;
   const candidates: string[] = [...getLearnedEndpoints()];
   const isHttps = window.location.protocol === 'https:';
   const port = isHttps ? (health.httpsPort || 4583) : (health.httpPort || 4580);
@@ -359,6 +384,33 @@ export async function discoverServerConnection(): Promise<ServerConnectionInfo> 
 
   const candidates = buildCandidateOrigins();
   const primary = candidates[0];
+
+  // Fast path: public domain (e.g. https://music.strawdev.xyz) — generous timeout, 1 retry, no LAN sweep
+  if (isPublicDomainHost(window.location.hostname)) {
+    const origin = window.location.origin;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const hit = await probeOrigin(origin, 6000);
+        if (navigator.onLine) {
+          setActiveEndpoint(hit.origin);
+          return {
+            reachable: true,
+            activeOrigin,
+            activeUrl: hit.origin,
+            label: activeLabel
+          };
+        }
+      } catch {
+        // retry once on transient cellular/network hiccup
+      }
+    }
+    return {
+      reachable: false,
+      activeOrigin: '',
+      activeUrl: origin,
+      label: 'Cloud'
+    };
+  }
 
   // Fast path: check currently active endpoint first
   if (primary) {
