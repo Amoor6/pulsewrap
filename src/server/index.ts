@@ -50,7 +50,7 @@ import {
   testS3Connection,
   warmStreamCacheInBackground
 } from './s3.js';
-import { db, ensureDevice, updateDeviceStorage } from './db.js';
+import { db, ensureDevice, mergeDuplicatePwaDevices, updateDeviceStorage } from './db.js';
 import {
   KNOWN_MPRIS_PLAYERS,
   normalizePlayerKey,
@@ -1739,7 +1739,7 @@ app.post('/api/sessions/sync', async (c) => {
     return c.json({ ok: false, error: 'Invalid sync payload' }, 400);
   }
 
-  ensureDevice(body.device.id, body.device.nickname, body.device.platform);
+  const canonicalDeviceId = ensureDevice(body.device.id, body.device.nickname, body.device.platform);
 
   const upsert = db.prepare(`
     INSERT INTO play_sessions (
@@ -1766,7 +1766,7 @@ app.post('/api/sessions/sync', async (c) => {
   try {
     for (const s of body.sessions) {
       if (!s.uuid || !s.trackId || !Number.isFinite(s.activeSeconds) || s.activeSeconds <= 0) continue;
-      const { id } = findTrack.get(s.uuid, body.device.id, s.trackId) as { id: number | null };
+      const { id } = findTrack.get(s.uuid, canonicalDeviceId, s.trackId) as { id: number | null };
       if (id === null) {
         missingReceiptIds.push(s.uuid);
         continue;
@@ -1776,7 +1776,7 @@ app.post('/api/sessions/sync', async (c) => {
       upsert.run(
         s.uuid,
         id,
-        body.device.id,
+        canonicalDeviceId,
         s.playerApp || 'PulseWrap PWA',
         s.startedAt,
         s.endedAt || s.startedAt,
@@ -1793,6 +1793,27 @@ app.post('/api/sessions/sync', async (c) => {
   }
 
   return c.json({ ok: true, accepted, missingReceiptIds });
+});
+
+app.post('/api/devices/deduplicate', (c) => {
+  const merged = mergeDuplicatePwaDevices();
+  return c.json({ ok: true, merged });
+});
+
+app.delete('/api/devices/:id', (c) => {
+  const devId = decodeURIComponent(c.req.param('id'));
+  const { c: sessionCount } = db
+    .prepare('SELECT COUNT(*) AS c FROM play_sessions WHERE device_id = ?')
+    .get(devId) as { c: number };
+  if (sessionCount > 0) {
+    return c.json(
+      { ok: false, error: `Device has ${sessionCount} listening session(s). Use Clean Duplicates to merge instead.` },
+      400
+    );
+  }
+  db.prepare('DELETE FROM device_local_tracks WHERE device_id = ?').run(devId);
+  db.prepare('DELETE FROM devices WHERE id = ?').run(devId);
+  return c.json({ ok: true });
 });
 
 // Delete all listening sessions for a specific playerApp (clean up non-music apps)

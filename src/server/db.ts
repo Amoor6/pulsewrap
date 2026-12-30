@@ -207,7 +207,36 @@ db.exec(`
     AND ta.track_id NOT IN (SELECT DISTINCT track_id FROM track_album_artists);
 `);
 
-export function ensureDevice(id: string, nickname: string, platform: string): void {
+export function ensureDevice(id: string, nickname: string, platform: string): string {
+  const safeName = (nickname || 'My Device').trim() || 'My Device';
+  const safePlatform = (platform || 'Web').trim() || 'Web';
+
+  // Consolidate browser/PWA devices that share the same nickname + platform
+  // (e.g. when localStorage was cleared or opened on a new origin/private tab).
+  if (id.startsWith('pwa-')) {
+    const exact = db
+      .prepare('SELECT id FROM devices WHERE id = ?')
+      .get(id) as { id: string } | undefined;
+    if (!exact) {
+      const existing = db
+        .prepare(`
+          SELECT id FROM devices
+          WHERE id LIKE 'pwa-%'
+            AND LOWER(TRIM(nickname)) = LOWER(TRIM(?))
+            AND LOWER(TRIM(platform)) = LOWER(TRIM(?))
+          ORDER BY last_synced_at DESC
+          LIMIT 1
+        `)
+        .get(safeName, safePlatform) as { id: string } | undefined;
+      if (existing) {
+        db.prepare('UPDATE devices SET last_synced_at = CURRENT_TIMESTAMP WHERE id = ?').run(
+          existing.id
+        );
+        return existing.id;
+      }
+    }
+  }
+
   const stmt = db.prepare(`
     INSERT INTO devices (id, nickname, platform, last_synced_at)
     VALUES (?, ?, ?, CURRENT_TIMESTAMP)
@@ -216,7 +245,85 @@ export function ensureDevice(id: string, nickname: string, platform: string): vo
       platform = COALESCE(NULLIF(excluded.platform, ''), devices.platform),
       last_synced_at = CURRENT_TIMESTAMP
   `);
-  stmt.run(id, nickname || 'My Device', platform || 'Web');
+  stmt.run(id, safeName, safePlatform);
+  return id;
+}
+
+export function mergeDuplicatePwaDevices(): number {
+  const rows = db
+    .prepare(`
+      SELECT
+        id, nickname, platform, last_synced_at,
+        offline_track_count, offline_audio_bytes, offline_cover_bytes, offline_lyrics_count, storage_reported_at
+      FROM devices
+      WHERE id LIKE 'pwa-%'
+      ORDER BY last_synced_at DESC
+    `)
+    .all() as Array<{
+    id: string;
+    nickname: string;
+    platform: string;
+    last_synced_at: string;
+    offline_track_count: number;
+    offline_audio_bytes: number;
+    offline_cover_bytes: number;
+    offline_lyrics_count: number;
+    storage_reported_at: string | null;
+  }>;
+
+  const groups = new Map<string, typeof rows>();
+  for (const r of rows) {
+    const key = `${r.nickname.trim().toLowerCase()}::${r.platform.trim().toLowerCase()}`;
+    const list = groups.get(key) || [];
+    list.push(r);
+    groups.set(key, list);
+  }
+
+  let merged = 0;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const moveSessions = db.prepare('UPDATE play_sessions SET device_id = ? WHERE device_id = ?');
+    const delDevice = db.prepare('DELETE FROM devices WHERE id = ?');
+    const updStorage = db.prepare(`
+      UPDATE devices SET
+        offline_track_count = ?,
+        offline_audio_bytes = ?,
+        offline_cover_bytes = ?,
+        offline_lyrics_count = ?,
+        storage_reported_at = ?
+      WHERE id = ?
+    `);
+
+    for (const list of groups.values()) {
+      if (list.length <= 1) continue;
+      const canonical = list[0]; // most recently synced
+      const bestStorage = list
+        .filter((d) => d.storage_reported_at)
+        .sort((a, b) => (b.storage_reported_at || '').localeCompare(a.storage_reported_at || ''))[0];
+
+      if (bestStorage && bestStorage.id !== canonical.id) {
+        updStorage.run(
+          bestStorage.offline_track_count,
+          bestStorage.offline_audio_bytes,
+          bestStorage.offline_cover_bytes,
+          bestStorage.offline_lyrics_count,
+          bestStorage.storage_reported_at,
+          canonical.id
+        );
+      }
+
+      for (const dup of list.slice(1)) {
+        moveSessions.run(canonical.id, dup.id);
+        delDevice.run(dup.id);
+        merged++;
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return merged;
 }
 
 export function updateDeviceStorage(
@@ -230,7 +337,7 @@ export function updateDeviceStorage(
     lyricsCount: number;
   }
 ): void {
-  ensureDevice(id, nickname, platform);
+  const canonicalId = ensureDevice(id, nickname, platform);
   db.prepare(`
     UPDATE devices SET
       offline_track_count = ?,
@@ -244,6 +351,16 @@ export function updateDeviceStorage(
     Math.max(0, Math.round(storage.audioBytes || 0)),
     Math.max(0, Math.round(storage.coverBytes || 0)),
     Math.max(0, Math.round(storage.lyricsCount || 0)),
-    id
+    canonicalId
   );
+}
+
+// Auto-consolidate any existing duplicate PWA device entries on startup
+try {
+  const mergedOnBoot = mergeDuplicatePwaDevices();
+  if (mergedOnBoot > 0) {
+    console.log(`[db] Consolidated ${mergedOnBoot} duplicate device row(s).`);
+  }
+} catch {
+  // ignore non-fatal startup cleanup error
 }

@@ -4,6 +4,7 @@ import {
   AlertCircle,
   Check,
   ChevronDown,
+  Cloud,
   Database,
   Download,
   FileJson,
@@ -15,6 +16,7 @@ import {
   Laptop,
   ListMusic,
   Loader2,
+  Lock,
   Mic2,
   Plus,
   RefreshCw,
@@ -123,6 +125,8 @@ export function SettingsView({
   onSignedOut?: () => void;
 }) {
   const [data, setData] = useState<SettingsPayload | null>(null);
+  const [settingsTab, setSettingsTab] = useState<'general' | 'cloud' | 'storage' | 'security' | 'library'>('general');
+  const [cleaningDevices, setCleaningDevices] = useState(false);
   const [deviceName, setDeviceName] = useState(getDeviceProfile().nickname);
 
   const [musicDir, setMusicDir] = useState('');
@@ -601,9 +605,61 @@ export function SettingsView({
   const certHttpUrl = `http://${primaryIp}:${httpPort}/certs/rootCA.cer`;
   const appHttpsUrl = `https://${primaryIp}:${httpsPort}`;
 
+  const handleDedupeDevices = async () => {
+    setCleaningDevices(true);
+    try {
+      const res = await apiFetch('/api/devices/deduplicate', { method: 'POST' });
+      const json = (await res.json().catch(() => ({}))) as { ok?: boolean; merged?: number };
+      if (res.ok && json.ok) {
+        await loadStorageOverview();
+        onLibraryChanged();
+        onNotify(
+          'success',
+          json.merged && json.merged > 0
+            ? `Merged ${json.merged} duplicate device entry(s)!`
+            : 'No duplicate devices found.'
+        );
+      }
+    } finally {
+      setCleaningDevices(false);
+    }
+  };
+
   return (
     <div className="animate-fade-up space-y-5 pb-8 max-w-4xl min-w-0">
+      {/* Clean Tabbed Settings Navigation */}
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1 min-w-0">
+        {(
+          [
+            { key: 'general', label: 'General', icon: Wifi },
+            { key: 'cloud', label: 'Cloud & Sync', icon: Cloud },
+            { key: 'storage', label: 'Storage', icon: HardDrive },
+            { key: 'security', label: 'Security', icon: Lock },
+            { key: 'library', label: 'Library & Tools', icon: FolderOpen }
+          ] as const
+        ).map((item) => {
+          const Icon = item.icon;
+          const active = settingsTab === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setSettingsTab(item.key)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap transition cursor-pointer shrink-0 border ${
+                active
+                  ? 'bg-emerald-500 text-zinc-950 border-emerald-400 shadow-sm'
+                  : 'bg-zinc-900/90 text-zinc-400 border-zinc-800/80 hover:text-white hover:border-zinc-700'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5 shrink-0" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {/* 1. Device Identity & Modular Connected Devices */}
+      {settingsTab === 'general' && (
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-4 min-w-0">
         <div className="flex items-center gap-2.5">
           <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -763,8 +819,32 @@ export function SettingsView({
           )}
         </div>
       </div>
+      )}
+
+      {/* Cloud & Sync Tab */}
+      {settingsTab === 'cloud' && (
+        <CloudStorageCard
+          mode="cloud"
+          storageOverview={storageOverview}
+          onReloadOverview={() => void loadStorageOverview()}
+          onNotify={onNotify}
+          onSignedOut={onSignedOut}
+        />
+      )}
+
+      {/* Security Tab */}
+      {settingsTab === 'security' && (
+        <CloudStorageCard
+          mode="security"
+          storageOverview={storageOverview}
+          onReloadOverview={() => void loadStorageOverview()}
+          onNotify={onNotify}
+          onSignedOut={onSignedOut}
+        />
+      )}
 
       {/* 2. Music Folders & Wrapped Date */}
+      {settingsTab === 'library' && (
       <form
         onSubmit={(e) => void handleSaveServerSettings(e)}
         className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-4 min-w-0"
@@ -993,8 +1073,10 @@ export function SettingsView({
           {saving ? 'Saving...' : 'Save Settings'}
         </button>
       </form>
+      )}
 
       {/* 3. Storage Across All Devices */}
+      {settingsTab === 'storage' && (
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-4 min-w-0">
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -1179,7 +1261,19 @@ export function SettingsView({
         {/* All Connected Devices Reported Storage */}
         {storageOverview && storageOverview.devices.length > 0 && (
           <div className="space-y-2 pt-2 border-t border-zinc-800/80">
-            <div className="text-xs font-semibold text-zinc-300">Connected Devices</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-zinc-300">
+                Connected Devices ({storageOverview.devices.length})
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleDedupeDevices()}
+                disabled={cleaningDevices}
+                className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-[11px] font-medium text-zinc-200 transition cursor-pointer"
+              >
+                {cleaningDevices ? 'Cleaning...' : 'Clean Duplicates'}
+              </button>
+            </div>
             <div className="space-y-1.5">
               {storageOverview.devices.map((dev) => {
                 const isThisDevice = dev.id === currentDeviceId;
@@ -1358,8 +1452,10 @@ export function SettingsView({
           </div>
         )}
       </div>
+      )}
 
       {/* 4. Linux Player Tracking (MPRIS Allowlist) */}
+      {settingsTab === 'library' && (
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-4 min-w-0">
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -1459,8 +1555,10 @@ export function SettingsView({
           </div>
         )}
       </div>
+      )}
 
       {/* 5. Vault Backup & Export */}
+      {settingsTab === 'library' && (
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-3.5 min-w-0">
         <div className="flex items-center gap-2.5">
           <Database className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -1533,8 +1631,10 @@ export function SettingsView({
           </label>
         </div>
       </div>
+      )}
 
       {/* 6. Duplicate Artist Merger */}
+      {settingsTab === 'library' && (
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-3.5 min-w-0">
         <div className="flex items-center gap-2.5">
           <GitMerge className="w-4 h-4 text-pink-400 shrink-0" />
@@ -1593,14 +1693,7 @@ export function SettingsView({
           </button>
         </div>
       </div>
-
-      {/* 7. Cloud Object Storage (ArvanCloud / S3) & VPS Security */}
-      <CloudStorageCard
-        storageOverview={storageOverview}
-        onReloadOverview={() => void loadStorageOverview()}
-        onNotify={onNotify}
-        onSignedOut={onSignedOut}
-      />
+      )}
     </div>
   );
 }

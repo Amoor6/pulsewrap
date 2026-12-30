@@ -239,16 +239,16 @@ export function getDashboardStats(range: StatsRange = '30d') {
   const deviceBreakdown = db
     .prepare(`
       SELECT
-        d.id,
-        d.nickname,
-        d.platform,
+        MAX(d.id) AS id,
+        MAX(d.nickname) AS nickname,
+        MAX(d.platform) AS platform,
         ps.player_app,
         SUM(ps.counted_as_play) AS plays,
         ROUND(SUM(ps.active_seconds) / 60.0, 1) AS minutes
       FROM play_sessions ps
       JOIN devices d ON d.id = ps.device_id
       ${whereClause}
-      GROUP BY d.id, ps.player_app
+      GROUP BY LOWER(TRIM(d.nickname)), LOWER(TRIM(d.platform)), ps.player_app
       ORDER BY minutes DESC
     `)
     .all(...params);
@@ -754,15 +754,15 @@ export function getWrappedReport(periodKey = 'all-time') {
   const devices = db
     .prepare(`
       SELECT
-        d.nickname,
-        d.platform,
+        MAX(d.nickname) AS nickname,
+        MAX(d.platform) AS platform,
         ps.player_app,
         SUM(ps.counted_as_play) AS plays,
         ROUND(SUM(ps.active_seconds) / 60.0, 1) AS minutes
       FROM play_sessions ps
       JOIN devices d ON d.id = ps.device_id
       ${whereSql}
-      GROUP BY d.id, ps.player_app
+      GROUP BY LOWER(TRIM(d.nickname)), LOWER(TRIM(d.platform)), ps.player_app
       ORDER BY minutes DESC
     `)
     .all(...params) as Array<{

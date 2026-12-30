@@ -92,12 +92,14 @@ export function CloudStorageCard({
   storageOverview,
   onReloadOverview,
   onNotify,
-  onSignedOut
+  onSignedOut,
+  mode = 'all'
 }: {
   storageOverview: StorageOverview | null;
   onReloadOverview: () => void;
   onNotify: (kind: 'success' | 'error' | 'info', text: string) => void;
   onSignedOut?: () => void;
+  mode?: 'all' | 'cloud' | 'security';
 }) {
   // S3 settings state
   const [s3Enabled, setS3Enabled] = useState(false);
@@ -462,9 +464,13 @@ export function CloudStorageCard({
       ? Math.round(((migration.completed + migration.skipped + migration.failed) / migration.total) * 100)
       : 0;
 
+  const showCloud = mode === 'all' || mode === 'cloud';
+  const showSecurity = mode === 'all' || mode === 'security';
+
   return (
     <div className="space-y-4">
       {/* Cloud Object Storage (ArvanCloud / Parspack / R2 / S3) */}
+      {showCloud && (
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-4 min-w-0">
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -770,8 +776,10 @@ export function CloudStorageCard({
           )}
         </div>
       </div>
+      )}
 
       {/* VPS Security & Passcode Lock */}
+      {showSecurity && (
       <div className="rounded-2xl bg-zinc-900/80 border border-zinc-800/90 p-4 sm:p-5 space-y-3.5 min-w-0">
         <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -902,6 +910,7 @@ export function CloudStorageCard({
           </code>
         </div>
       </div>
+      )}
     </div>
   );
 }
