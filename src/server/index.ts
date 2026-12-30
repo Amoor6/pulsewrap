@@ -750,11 +750,14 @@ app.post('/api/library/rescan', async (c) => {
   return c.json({ ok: true, ...result });
 });
 
+const FAST_HASH_LIMIT = 2 * 1024 * 1024;
+
 async function streamFileToDiskWithHash(
   file: File,
   destPath: string
 ): Promise<{ hash: string; size: number }> {
   const hash = crypto.createHash('sha256');
+  let hashedBytes = 0;
   const out = fs.createWriteStream(destPath);
   let size = 0;
   const reader = file.stream().getReader();
@@ -763,7 +766,12 @@ async function streamFileToDiskWithHash(
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
-      hash.update(value);
+      if (hashedBytes < FAST_HASH_LIMIT) {
+        const remaining = FAST_HASH_LIMIT - hashedBytes;
+        const slice = value.byteLength <= remaining ? value : value.subarray(0, remaining);
+        hash.update(slice);
+        hashedBytes += slice.byteLength;
+      }
       size += value.byteLength;
       if (!out.write(value)) {
         await new Promise<void>((resolve, reject) => {
@@ -780,6 +788,7 @@ async function streamFileToDiskWithHash(
         });
       }
     }
+    hash.update(String(size));
     await new Promise<void>((resolve, reject) => {
       out.end((err?: Error | null) => (err ? reject(err) : resolve()));
     });

@@ -650,11 +650,11 @@ export async function offloadTrackToS3(
   deleteLocal: boolean
 ): Promise<{ storageKey: string; uploaded: boolean }> {
   const key = buildAudioObjectKey(fileHash, ext);
-  const stat = fs.statSync(filePath);
+  const { hash: contentSha256, size } = await hashFileSha256(filePath);
   const head = await s3HeadObject(key);
   let uploaded = false;
-  if (!head.exists || (head.size !== undefined && head.size !== stat.size)) {
-    await s3PutFile(key, filePath, mime, fileHash);
+  if (!head.exists || (head.size !== undefined && head.size !== size)) {
+    await s3PutFile(key, filePath, mime, contentSha256);
     uploaded = true;
   }
 
@@ -663,7 +663,7 @@ export async function offloadTrackToS3(
       UPDATE tracks
       SET storage_provider = 's3', storage_key = ?, storage_mime = ?, file_size = ?, file_path = NULL
       WHERE id = ?
-    `).run(key, mime, stat.size, trackId);
+    `).run(key, mime, size, trackId);
     try {
       if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
     } catch (err) {
@@ -674,7 +674,7 @@ export async function offloadTrackToS3(
       UPDATE tracks
       SET storage_provider = 's3', storage_key = ?, storage_mime = ?, file_size = ?
       WHERE id = ?
-    `).run(key, mime, stat.size, trackId);
+    `).run(key, mime, size, trackId);
   }
 
   return { storageKey: key, uploaded };

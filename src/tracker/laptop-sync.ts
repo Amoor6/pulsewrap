@@ -76,14 +76,21 @@ let syncPending = false;
 let inventoryTimer: ReturnType<typeof setTimeout> | null = null;
 let lastPullRunning = false;
 
-function hashFileSha256(filePath: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    const rs = fs.createReadStream(filePath);
-    rs.on('data', (chunk) => hash.update(chunk));
-    rs.on('error', reject);
-    rs.on('end', () => resolve(hash.digest('hex')));
-  });
+// Match PulseWrap server's fast dedup hash: sha256(first 2MB + String(fileSize))
+async function hashFileFast(filePath: string): Promise<string> {
+  const stat = await fs.promises.stat(filePath);
+  const hash = crypto.createHash('sha256');
+  const chunkSize = Math.min(stat.size, 2 * 1024 * 1024);
+  const buf = Buffer.alloc(chunkSize);
+  const fh = await fs.promises.open(filePath, 'r');
+  try {
+    await fh.read(buf, 0, chunkSize, 0);
+    hash.update(buf);
+    hash.update(String(stat.size));
+    return hash.digest('hex');
+  } finally {
+    await fh.close();
+  }
 }
 
 async function computeCachedHash(filePath: string): Promise<string | null> {
@@ -94,7 +101,7 @@ async function computeCachedHash(filePath: string): Promise<string | null> {
     if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs) {
       return prev.hash;
     }
-    const hash = await hashFileSha256(filePath);
+    const hash = await hashFileFast(filePath);
     hashCache.set(filePath, { size: st.size, mtimeMs: st.mtimeMs, hash });
     return hash;
   } catch {
